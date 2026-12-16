@@ -320,8 +320,35 @@ typedef struct Recent
 	XLogRecPtr	lsn;
 	int			nrels;
 	uint16		chain;			/* the commit before it in its bucket of recent_heads, as its slot + 1; 0 ends the bucket */
+	uint64		kept;			/* the number of the commit kept with its rows (KeptCommit), 0 for none: a read set registered late is matched against those rather than its tables */
 	Oid			rels[RECENT_RELS];
 } Recent;
+
+/*
+ * The commits decoded while a helper runs a query, with their rows: its read set is registered once it is done, and
+ * they are matched against it then, as they would have been had it been there (kyber_decoder_replay).
+ */
+#define KEEP_MAX_BYTES (16 * 1024 * 1024)
+
+typedef struct KeptChange
+{
+	Oid			relid;
+	TupleDesc	desc;			/* counted */
+	bool		identity_full;
+	KyberChange *change;
+} KeptChange;
+
+typedef struct KeptCommit
+{
+	dlist_node	node;
+	uint64		seq;
+	uint64		full;
+	TransactionId xid;
+	XLogRecPtr	lsn;
+	int			n;
+	int			room;
+	KeptChange *changes;
+} KeptCommit;
 
 /* A slot + 1 of the ring fits recent_heads and `chain`, and a bucket is the low bits of a hash. */
 StaticAssertDecl(RECENT < PG_UINT16_MAX && (RECENT & (RECENT - 1)) == 0, "RECENT is a power of two that fits a uint16");
@@ -401,6 +428,12 @@ typedef struct State
 	Recent	   *recent;
 	int			recent_next;
 	int			recent_count;
+	/* commits kept with their rows, oldest first, while a helper runs (kyber_decoder_keep) */
+	bool		keeping;
+	dlist_head	kept;			/* KeptCommit */
+	uint64		kept_seq;		/* the last one's number */
+	Size		kept_bytes;
+	KeptCommit *keep;			/* the transaction being replayed, while every change of it is a row kept; NULL once one is not */
 	uint16	   *recent_heads;	/* the ring's commits by a hash of their xids, RECENT buckets each of the newest one's slot + 1 (0: none), the rest chained through `chain` */
 	/* the newest xid, in 64 bits, and the end of the last, of the commits the ring has let go of to make room; 0 while it has let go of none */
 	uint64		dropped_newest;
@@ -1502,8 +1535,10 @@ recent_reaches(DSub *sub, Recent *r)
  * The ring keeps the last RECENT commits that wrote anything. A commit decoded before them that the snapshot does not show (one a synchronous standby holds back while that many others commit without waiting for it; a query it reached already counts on this too, since its rerun leaves a commit it does not show to be reported again here) is in the snapshot's list of transactions in progress and has committed by the commit log, or, where the scan went back through the whole ring, may be past its xmax: each such one the ring no longer holds reaches the read set, whatever it wrote, which costs a rerun once it shows, and one past the xmax, which the ring cannot name, is reported as the newest it let go of. Its commit ended before the last commit the ring let go of, so reporting it there lowers how far the worker says it got below every position a client that saw it could hold.
  */
 static void
-report_recent(LogicalDecodingContext *ctx, State *st, DSub *sub, Snap *snap)
+report_recent(LogicalDecodingContext *ctx, State *st, DSub *sub, Snap *snap, bool replays)
 {
+	/* With `replays`, the commits kept with their rows are left to kyber_decoder_replay, which the caller calls next. */
+	uint64		kept_from = replays && !dlist_is_empty(&st->kept) ? dlist_head_element(KeptCommit, node, &st->kept)->seq : 0;
 	uint64		xmin = full_xid(snap->xmin);
 	uint64		xmax = full_xid(snap->xmax);
 	int			scanned;
@@ -1515,6 +1550,8 @@ report_recent(LogicalDecodingContext *ctx, State *st, DSub *sub, Snap *snap)
 
 		if (r->newest < xmax)
 			break;
+		if (kept_from != 0 && r->kept >= kept_from)
+			continue;
 		/* Older than the xmin in 64 bits, where 32 could not tell after a long quiet, it is shown. */
 		if (r->xid >= xmin && !snap_shows(snap, (TransactionId) r->xid) && recent_reaches(sub, r))
 			report_hit(ctx, sub, (TransactionId) r->xid, r->lsn);
@@ -1525,6 +1562,8 @@ report_recent(LogicalDecodingContext *ctx, State *st, DSub *sub, Snap *snap)
 		uint64		full = full_xid(xid);
 		int			slot = recent_slot(st, full);
 
+		if (slot >= 0 && kept_from != 0 && st->recent[slot].kept >= kept_from)
+			continue;
 		if (slot >= 0)
 		{
 			/* One the scan above did not reach: as old as where it stopped, or older. */
@@ -1636,7 +1675,7 @@ kyber_decoder_set(LogicalDecodingContext *ctx, int64 id, const char *readset, Si
 	if (snap.present)
 	{
 		ctx->accept_writes = true;
-		report_recent(ctx, st, sub, &snap);
+		report_recent(ctx, st, sub, &snap, true);
 		ctx->accept_writes = accept;
 	}
 	report_open(st, sub, &snap);
@@ -1732,7 +1771,7 @@ kyber_decoder_extend(LogicalDecodingContext *ctx, int64 id, const char *readset,
 	if (snap.present)
 	{
 		ctx->accept_writes = true;
-		report_recent(ctx, st, sub, &snap);
+		report_recent(ctx, st, sub, &snap, false);
 		ctx->accept_writes = accept;
 	}
 	report_open(st, sub, &snap);
@@ -2514,6 +2553,7 @@ typedef struct ChangeView
 	bool		unusable;
 	KyberChange *change;		/* what the worker's delta path holds of it, made once */
 	bool		whole_old;		/* its old row is whole whatever the table's replica identity: a tracked table's (track.c) */
+	bool		identity_full;	/* the table's replica identity is FULL */
 } ChangeView;
 
 /* A row of the change, deformed once. */
@@ -2643,7 +2683,7 @@ reaches(State *st, DRel *rel, ChangeView *v)
 	if (rel->mode == 'K' && key_known(st, v, rel))
 		return true;
 	/* Old rows that were whole when captured are keys-only since: nothing says where the row was. */
-	if (rel->mode == 'F' && !v->whole_old && v->relation->rd_rel->relreplident != REPLICA_IDENTITY_FULL && !v->insert)
+	if (rel->mode == 'F' && !v->whole_old && !v->identity_full && !v->insert)
 		return true;
 	return false;
 }
@@ -3415,6 +3455,7 @@ kyber_startup(LogicalDecodingContext *ctx, OutputPluginOptions *opt, bool is_ini
 	st->open_hits = hash_create("kyber streamed transactions' hits", 16, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	dlist_init(&st->all);
 	dlist_init(&st->bodies);
+	dlist_init(&st->kept);
 	ctx->output_plugin_private = st;
 	opt->output_type = OUTPUT_PLUGIN_TEXTUAL_OUTPUT;
 	opt->receive_rewrites = false;
@@ -3433,6 +3474,8 @@ settle_snapshot(State *st, ReorderBufferTXN *txn)
 	return txn->base_snapshot_lsn < st->settled_lsn;
 }
 
+static void keep_not(State *st);
+
 static void
 kyber_begin(LogicalDecodingContext *ctx, ReorderBufferTXN *txn)
 {
@@ -3443,6 +3486,9 @@ kyber_begin(LogicalDecodingContext *ctx, ReorderBufferTXN *txn)
 	set_xid(st, txn->xid);
 	st->txn = txn;
 	st->nrels = 0;
+	keep_not(st);
+	if (st->keeping)
+		st->keep = MemoryContextAllocZero(st->cxt, sizeof(KeptCommit));
 	st->unsettled = settle_snapshot(st, txn);
 	/* Asked here, where the catalog is still as it was before the transaction's own rows. One that reaches every query anyway is not asked. */
 	st->types_changed = st->unsettled ? NO_TYPE_CHANGE : changes_a_type(txn, InvalidXLogRecPtr, NULL);
@@ -3498,7 +3544,7 @@ hand_over(State *st, Watcher *w, ChangeView *v)
 	if (w->sub->noted_stamp == st->stamp)
 		return true;
 	if (v->change == NULL)
-		v->change = kyber_change_make(v->desc, v->newt, v->oldt, v->insert, v->whole_old || v->relation->rd_rel->relreplident == REPLICA_IDENTITY_FULL, st->xid, st->txn->end_lsn);
+		v->change = kyber_change_make(v->desc, v->newt, v->oldt, v->insert, v->whole_old || v->identity_full, st->xid, st->txn->end_lsn);
 	if (w->rel->driving)
 	{
 		if (!kyber_delta_note(w->sub->id, v->change, v->desc))
@@ -3689,9 +3735,164 @@ check_by_value(State *st, ByRel *br, ChangeView *v, bool old_row)
 	return true;
 }
 
+static void
+let_go_kept(State *st, KeptCommit *k)
+{
+	int			i;
+
+	for (i = 0; i < k->n; i++)
+	{
+		TupleDesc	desc = k->changes[i].desc;
+
+		st->kept_bytes -= k->changes[i].change->size + sizeof(KeptChange);
+		kyber_change_release(k->changes[i].change);
+		if (--desc->tdrefcount == 0)
+			FreeTupleDesc(desc);
+	}
+	if (k->changes)
+		pfree(k->changes);
+	pfree(k);
+}
+
+/* The transaction being replayed is not one whose every change is a row kept: whoever registers late goes by the tables it wrote. */
+static void
+keep_not(State *st)
+{
+	if (st->keep != NULL)
+		let_go_kept(st, st->keep);
+	st->keep = NULL;
+}
+
+/* A row's change, kept with its transaction's while a helper runs: NULL where none is. */
+static KyberChange *
+keep_change(State *st, Relation relation, ReorderBufferChange *change)
+{
+	KeptCommit *k = st->keep;
+	KeptChange *c;
+	TupleDesc	desc = RelationGetDescr(relation);
+	bool		full = relation->rd_rel->relreplident == REPLICA_IDENTITY_FULL;
+
+	if (k == NULL || st->streaming)
+		return NULL;
+	if (st->kept_bytes > KEEP_MAX_BYTES)
+	{
+		keep_not(st);
+		return NULL;
+	}
+	if (k->n == k->room)
+	{
+		k->room = Max(k->room * 2, 4);
+		k->changes = k->changes ? repalloc_huge(k->changes, sizeof(KeptChange) * k->room) : MemoryContextAllocHuge(st->cxt, sizeof(KeptChange) * k->room);
+	}
+	c = &k->changes[k->n];
+	c->relid = RelationGetRelid(relation);
+	c->identity_full = full;
+	c->change = kyber_change_make(desc, CHANGE_NEW(change), CHANGE_OLD(change), change->action == REORDER_BUFFER_CHANGE_INSERT, full, st->xid, st->txn->end_lsn);
+	c->desc = desc;
+	/* As the caches hold one: no resource owner's. */
+	desc->tdrefcount++;
+	k->n++;
+	st->kept_bytes += c->change->size + sizeof(KeptChange);
+	return c->change;
+}
+
+/* Keeps the rows of every commit decoded from here on, while `on`: the number the next one's is past. */
+uint64
+kyber_decoder_keep(LogicalDecodingContext *ctx)
+{
+	State	   *st = ctx->output_plugin_private;
+
+	st->keeping = true;
+	return st->kept_seq;
+}
+
+/* Lets go of the commits kept up to number `upto`; with `stop`, of every one, and keeps no more. */
+void
+kyber_decoder_let_go(LogicalDecodingContext *ctx, uint64 upto, bool stop)
+{
+	State	   *st = ctx->output_plugin_private;
+
+	if (stop)
+		st->keeping = false;
+	while (!dlist_is_empty(&st->kept))
+	{
+		KeptCommit *k = dlist_head_element(KeptCommit, node, &st->kept);
+
+		if (!stop && k->seq > upto)
+			break;
+		dlist_delete(&k->node);
+		let_go_kept(st, k);
+	}
+}
+
+/*
+ * A read set registered after commits were decoded that its snapshot does not show: each change of those kept with
+ * their rows is matched against it now, in order, and what reaches it goes to the worker as the commit itself would
+ * have sent it.
+ */
+void
+kyber_decoder_replay(LogicalDecodingContext *ctx, int64 id, bool (*shows) (void *arg, TransactionId xid), void *arg)
+{
+	State	   *st = ctx->output_plugin_private;
+	SubEntry   *e = hash_search(st->subs, &id, HASH_FIND, NULL);
+	TransactionId was_xid = st->xid;
+	bool		accept = ctx->accept_writes;
+	dlist_iter	iter;
+	DSub	   *sub;
+
+	if (e == NULL || dlist_is_empty(&st->kept))
+		return;
+	sub = e->sub;
+	dlist_foreach(iter, &st->kept)
+	{
+		KeptCommit *k = dlist_container(KeptCommit, node, iter.cur);
+		int			i;
+
+		if (shows(arg, k->xid))
+			continue;
+		st->xid = k->xid;
+		st->full = k->full;
+		st->hits = NIL;
+		if (sub->all && k->n > 0)
+			hit(st, sub);
+		for (i = 0; i < k->n; i++)
+		{
+			KeptChange *c = &k->changes[i];
+			ChangeView	view = {0};
+			MemoryContext old;
+			Watcher    *w;
+
+			view.desc = c->desc;
+			view.newt = c->change->newt;
+			view.oldt = c->change->oldt;
+			view.insert = c->change->insert;
+			view.identity_full = c->identity_full;
+			view.change = c->change;
+			st->stamp++;
+			old = MemoryContextSwitchTo(st->change_cxt);
+			for (w = sub->watchers; w; w = w->next)
+				if (w->rel != NULL && w->br->relid == c->relid)
+					check(st, w, &view);
+			MemoryContextSwitchTo(old);
+			MemoryContextReset(st->change_cxt);
+		}
+		if (st->hits != NIL)
+		{
+			ctx->accept_writes = true;
+			OutputPluginPrepareWrite(ctx, true);
+			appendStringInfo(ctx->out, "H %u %X/%X " INT64_FORMAT "%s", k->xid, LSN_FORMAT_ARGS(k->lsn), sub->id, sub->delta && sub->hit_delta ? "d" : "");
+			OutputPluginWrite(ctx, true);
+			ctx->accept_writes = accept;
+			st->hits = NIL;
+			MemoryContextReset(st->txn_cxt);
+		}
+	}
+	set_xid(st, was_xid);
+}
+
 /* A change to a row, decoded or captured (kyber_message), against the read sets on its table. */
 static void
-match_change(State *st, Relation relation, HeapTuple newt, HeapTuple oldt, bool insert, bool whole_old)
+match_change(State *st, Relation relation, HeapTuple newt, HeapTuple oldt, bool insert, bool whole_old, KyberChange *made)
 {
 	Oid			relid = RelationGetRelid(relation);
 	ByRel	   *br;
@@ -3710,6 +3911,10 @@ match_change(State *st, Relation relation, HeapTuple newt, HeapTuple oldt, bool 
 	view.oldt = oldt;
 	view.insert = insert;
 	view.whole_old = whole_old;
+	view.identity_full = relation->rd_rel->relreplident == REPLICA_IDENTITY_FULL;
+	view.change = made;
+	if (made)
+		made->refs++;
 	st->stamp++;
 	old = MemoryContextSwitchTo(st->change_cxt);
 	dlist_foreach(iter, &br->scan)
@@ -3798,7 +4003,7 @@ kyber_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, Relation relati
 	}
 #endif
 	note_written(st, RelationGetRelid(relation));
-	match_change(st, relation, CHANGE_NEW(change), CHANGE_OLD(change), change->action == REORDER_BUFFER_CHANGE_INSERT, false);
+	match_change(st, relation, CHANGE_NEW(change), CHANGE_OLD(change), change->action == REORDER_BUFFER_CHANGE_INSERT, false, keep_change(st, relation, change));
 }
 
 /* Every read set on a table, as a TRUNCATE reaches them. */
@@ -3938,7 +4143,7 @@ match_tracked_rows(State *st, const char *rows, Size bytes)
 			ItemPointerSetInvalid(&newt.t_self);
 			newt.t_tableOid = r->relid;
 			newt.t_data = (HeapTupleHeader) (data + MAXALIGN(r->oldlen));
-			match_change(st, t->rel, r->newlen > 0 ? &newt : NULL, r->oldlen > 0 ? &oldt : NULL, r->kind == KYBER_TRACK_INSERT, true);
+			match_change(st, t->rel, r->newlen > 0 ? &newt : NULL, r->oldlen > 0 ? &oldt : NULL, r->kind == KYBER_TRACK_INSERT, true, NULL);
 		}
 	}
 	foreach(lc, rels)
@@ -3967,6 +4172,8 @@ kyber_message(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecPtr lsn
 
 	if (!transactional || strcmp(prefix, KYBER_TRACK_PREFIX) != 0)
 		return;
+	if (!st->streaming)
+		keep_not(st);
 	/* Any role may log a message under the prefix: one without the key's MAC says nothing. */
 	signed_by = kyber_track_signed(message, size);
 	if (signed_by == KYBER_TRACK_FORGED)
@@ -4014,6 +4221,8 @@ kyber_truncate(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, int nrelation
 	int			i;
 	dlist_iter	iter;
 
+	if (!st->streaming)
+		keep_not(st);
 	dlist_foreach(iter, &st->all)
 		hit(st, dlist_container(DSub, all_node, iter.cur));
 	for (i = 0; i < nrelations; i++)
@@ -4054,7 +4263,10 @@ note_commit(State *st, TransactionId xid, XLogRecPtr end_lsn)
 	}
 	st->pending.xids[st->pending.n++] = full;
 	if (st->nrels == 0)
+	{
+		keep_not(st);
 		return;
+	}
 	r = &st->recent[st->recent_next];
 	if (st->recent_count == RECENT)
 	{
@@ -4073,6 +4285,16 @@ note_commit(State *st, TransactionId xid, XLogRecPtr end_lsn)
 	st->recent_heads[recent_bucket(full)] = st->recent_next + 1;
 	r->newest = st->recent_count > 0 ? Max(full, st->recent[(st->recent_next - 1 + RECENT) % RECENT].newest) : full;
 	r->lsn = end_lsn;
+	r->kept = 0;
+	if (st->keep != NULL)
+	{
+		st->keep->seq = r->kept = ++st->kept_seq;
+		st->keep->full = full;
+		st->keep->xid = xid;
+		st->keep->lsn = end_lsn;
+		dlist_push_tail(&st->kept, &st->keep->node);
+		st->keep = NULL;
+	}
 	r->nrels = st->nrels;
 	memcpy(r->rels, st->rels, sizeof(r->rels));
 	st->recent_next = (st->recent_next + 1) % RECENT;
@@ -4088,8 +4310,12 @@ kyber_commit(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecPtr comm
 	bool		first = true;
 
 	/* This transaction's DDL reaches the queries that depend on it. A stream never takes this short cut: an ANALYZE is never so large. */
+	if (txn->ninvalidations > 0)
+		keep_not(st);
 	if (txn->ninvalidations > 0 && !wrote_only_statistics(txn))
 		reach_invalidated(st, txn, 0, true);
+	if (st->unsettled || st->types_changed != NO_TYPE_CHANGE)
+		keep_not(st);
 	if (st->unsettled)
 	{
 		reach_everything(st);
@@ -4320,6 +4546,7 @@ kyber_stream_commit(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecP
 		return;
 	st->nrels = t->nrels;
 	memcpy(st->rels, t->rels, sizeof(st->rels));
+	keep_not(st);
 	note_commit(st, txn->xid, txn->end_lsn);
 	if (t->types_changed != NO_TYPE_CHANGE)
 		kyber_types_changed(txn->xid);

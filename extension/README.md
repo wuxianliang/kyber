@@ -17,7 +17,7 @@ On Postgres 19, that is the entire install — the first live query enables logi
 
 ### Workers, slots, and memory limits
 
-- **Workers and slots:** Each database with active live queries uses one background worker and one temporary logical slot (`max_worker_processes`, `max_replication_slots`). Idle databases hold neither. `kyber.max_databases` (default `32`, set at startup when preloaded) caps concurrent workers across the server (~7.5 KB shared memory per slot at startup). The worker loads its `kyber` output plugin directly without needing `output_plugin_libraries`.
+- **Workers and slots:** Each database with active live queries uses one background worker and one temporary logical slot (`max_worker_processes`, `max_replication_slots`). Idle databases hold neither. `kyber.max_databases` (default `32`, set at startup when preloaded) caps concurrent workers across the server (~8.5 KB shared memory per slot at startup). The worker loads its `kyber` output plugin directly without needing `output_plugin_libraries`.
 - **WAL cap:** Set `max_slot_wal_keep_size` so a stalled worker cannot fill the disk. Past the cap, Postgres ends the worker and live queries resubscribe on a fresh slot.
 - **Delivery buffer:** `kyber.delivery_memory` (default `64 MB`, reloadable) bounds server-wide shared memory for queued results, growing on demand. One client channel may use up to a quarter of it before being evicted to resubscribe; single results larger than the whole buffer are refused. Under pressure (4,096 channels or memory full), a tenant evicts heavier users first so one slow client cannot starve others ([design](https://github.com/reylosql/kyber/blob/main/docs/design.md#delivery)).
 - **Result size caps:** `kyber.max_result_rows` (default `100,000`, `0` = unlimited) and `kyber.max_result_bytes` (default `8 MB` JSON text, `0` = unlimited) are captured at subscribe time; exceeding either ends that query. Superuser-only (server, role, or session).
@@ -35,8 +35,9 @@ Because reruns execute inside Postgres, superusers can bound any single query's 
 | `kyber.rerun_delay_warn_after` | 5 s (`0` = never) | Warns the same way when `kyber.rerun_max_share` or locks delay a query past this threshold. |
 | `kyber.rerun_lock_timeout` | 50 ms (`0` = none) | Max wait for a table lock so reruns never queue behind migrations. Timed-out runs retry cleanly afterward. |
 | `kyber.rerun_max_share` | 10% (`100` = none) | Max worker CPU share per live query (at 10%, a 100 ms run waits ≥900 ms). Sub-millisecond runs wait only if another query is queued. On Linux, OS-preempted time is excluded. |
+| `kyber.rerun_helpers` | 0 (at most 16) | Processes beside the worker that make the runs of 10 ms or more (`kyber.rerun_helper_ms`), so that [no other live query waits for them](https://github.com/reylosql/kyber/blob/main/docs/design.md#runs-in-helpers). Each takes one of `max_worker_processes` while it has work. |
 
-Inspect running statements in `pg_stat_activity` (`backend_type = 'kyber worker'`). Calling `pg_cancel_backend` cancels the active rerun and its live query without stopping the worker (or restarts a worker still waiting on slot creation). If a rerun ignores cancellation for an extra 10 s (or another timeout duration), the worker exits, clients resubscribe, and the next worker refuses that query. `dblink` is refused inside reruns.
+Inspect running statements in `pg_stat_activity` (`backend_type = 'kyber worker'` or `'kyber helper'`). Calling `pg_cancel_backend` cancels the active rerun and its live query without stopping the worker (or restarts a worker still waiting on slot creation). If a rerun ignores cancellation for an extra 10 s (or another timeout duration), the worker exits, clients resubscribe, and the next worker refuses that query. `dblink` is refused inside reruns.
 
 ### Preloading
 
@@ -245,7 +246,7 @@ Because the worker's logical slot is temporary, nothing outlives a stopped serve
 | Group | Fields |
 | --- | --- |
 | **Worker & mode** | `preloaded`, `worker` (PID), `waiting` (slot-creation blockers), `epoch`, `standby`, `enabled`, `processed` (LSN) |
-| **Queries & runs** | `queries`, `subscriptions`, `reruns`, `parallel_runs`, `batches`, `turns`, `pass_gap_ms`, `gap_waits`, `families`, `family_queries`, `plans`, `checks` |
+| **Queries & runs** | `queries`, `subscriptions`, `reruns`, `parallel_runs`, `helpers`, `helper_runs`, `helper_checks`, `helper_drops`, `batches`, `turns`, `pass_gap_ms`, `gap_waits`, `families`, `family_queries`, `plans`, `checks` |
 | **Memory & delivery** | `memory`, `max_memory`, `decoding`, `undelivered_bytes`, `request_bytes`, `evictions`, `recycles`, `last_recycle` |
 | **Standby & coarse scans** | `conflicts`, `replay_waits`, `replay_misses`, `coarse`, `coarse_queries` (statement + tables, redacted per `pg_stat_activity` rules) |
 | **Delta path** | `deltas`, `probes`, `probe_ms`, `run_ms`, `probe_wait_ms`, `run_wait_ms`, `delta_queries`, `delta_breaks`, `delta_rests`, `delta_rest_holds`, `delta_returns`, `delta_revalidations`, `classifications`, `delta_checks`, `delta_mismatches`, `scrubs`, `off_path`, `off_path_statements` (latest 8 with `why`), `probation_passes`/`probation_failures` (deprecated, gone in 0.2.0) |

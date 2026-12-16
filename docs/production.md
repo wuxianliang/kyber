@@ -6,11 +6,12 @@ Kyber is a preview that runs inside Postgres. This guide covers settings, role a
 
 | Setting | Default | What it bounds | When to change it |
 | --- | --- | --- | --- |
-| `kyber.rerun_timeout` | 10 s | Maximum time for one rerun. Exceeding it ends that live query with an error naming the setting. | Lower to what your slowest live query needs. Because each database's worker runs one query at a time, one slow query stalls the rest. `0` disables the limit; also configurable [per role](#per-role-limits). |
+| `kyber.rerun_timeout` | 10 s | Maximum time for one rerun. Exceeding it ends that live query with an error naming the setting. | Lower to what your slowest live query needs. Because each database's worker runs one query at a time, one slow query stalls the rest, unless a helper runs it (below). `0` disables the limit; also configurable [per role](#per-role-limits). |
 | `kyber.max_worker_memory` | 1/16 of server RAM | Memory one database's worker may hold (read sets, row hashes, plans, caches). Past it, new queries are refused and growing ones end. | Lower if several databases run live queries, since each worker takes its own sixteenth ([sizing](#sizing-and-memory)). |
 | `kyber.max_result_rows`, `kyber.max_result_bytes` | 100,000 rows, 8 MB | Maximum size of a single live query's result. Exceeding either ends the query. | [Page with `LIMIT`](../kybersql/README.md#paging), or raise for larger results. Each rerun buffers its rows' text and sends full results to new subscribers. |
 | `kyber.delivery_memory` | 64 MB | Shared memory across the server for results awaiting delivery. Clients falling more than a quarter behind reconnect and resync. | Raise if `evictions` in `kyber.server()` climbs. |
 | `kyber.rerun_max_share` | 10% | Share of worker time one live query may consume. At 10%, a 100 ms rerun waits at least 900 ms before running again. Sub-millisecond queries wait only when another query is queued. | Lower to stop a busy query from starving others; raise to keep a query closer to commits. |
+| `kyber.rerun_helpers` | 0 | Processes beside the worker that make the runs of 10 ms or more, at most 16, so that [no other live query waits for them](design.md#runs-in-helpers). | Raise to 1 or more where queries that take over 10 ms to run share a database with ones that must stay fast. Each takes one of `max_worker_processes` and the memory of a session of its own. |
 | `kyber.delta_path` | on | Enables incremental per-key probing for queries whose rows map 1:1 to a single table ([below](#delivered-states)). | Turn off to force full reruns on every change. |
 | `kyber.delta_aggregates` | `maintain` | Controls aggregate updates: `maintain` updates kept group states, `probe` re-reads changed groups via SQL, `off` reruns the whole query. | Set to `probe` or `off` when troubleshooting aggregate results. |
 | `kyber.delta_members` | 100,000 rows | Caps how many row-to-group (or join/sublink column) mappings the worker caches when a table's replica identity is neither `FULL` nor covers those columns. Small maps build right after the first run; larger ones build on the first update or delete. | Raise for larger tables, or set `REPLICA IDENTITY FULL` on the table to avoid the map and update aggregates directly. |
@@ -381,6 +382,7 @@ Key fields to monitor:
 | `undelivered_bytes`, `evictions` | Shared-memory backlog awaiting reads, and clients evicted for falling behind. |
 | `delta_mismatches`, `off_path` | Delta results that differed from a full run, and statements removed from the delta path. Both should stay `0`. (`probation_passes` and `probation_failures` are deprecated and removed in 0.2.0.) |
 | `recycles`, `last_recycle` | How often and when the worker restarted itself to reclaim permanent Postgres cache memory. |
+| `helpers`, `helper_runs`, `helper_checks`, `helper_drops` | [Helper processes](design.md#runs-in-helpers) running now, the runs and delta checks they made, and the results dropped because a table changed meanwhile. |
 | `parallel_runs` | Full runs that launched parallel workers ([runs in parallel](design.md#runs-in-parallel)), sharing `max_parallel_workers` and `max_worker_processes` with normal clients. |
 | `batches`, `turns` | Batches processed and transactions used (one per batch on a primary; extra turns on a standby after runs calling user-defined functions). |
 | `conflicts`, `replay_waits`, `replay_misses` | On a standby: recovery-cancelled transactions, turns that waited for WAL replay, and timeouts that fell back to full runs. |
@@ -389,7 +391,7 @@ Key fields to monitor:
 | `coalesced` | Preloaded: server-wide buffered bytes (`waiting`) and writes `written` or `dropped` since start. |
 | `tracked` | Preloaded: server-wide unlogged bytes `waiting`, plus transactions matched row-by-row (`queued`) vs. waking whole tables (`whole`). |
 
-See [the extension's README](../extension/README.md) for every field. You can inspect the worker's active statement in `pg_stat_activity` (`backend_type = 'kyber worker'`), and cancel a stuck rerun with `pg_cancel_backend(pid)`.
+See [the extension's README](../extension/README.md) for every field. You can inspect the active statements in `pg_stat_activity` (`backend_type = 'kyber worker'`, and `'kyber helper'` for [its helpers](design.md#runs-in-helpers)), and cancel a stuck rerun with `pg_cancel_backend(pid)`.
 
 ## Upgrading and uninstalling
 

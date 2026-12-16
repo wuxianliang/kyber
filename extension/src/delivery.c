@@ -357,6 +357,13 @@ kyber_delivery_allocate_fixed(Size size)
 	return try_map(size);
 }
 
+void
+kyber_delivery_free_fixed(dsa_pointer p)
+{
+	kyber_delivery_attach();
+	dsa_free(area, p);
+}
+
 static uint32
 bucket_of(const ChannelKey *key)
 {

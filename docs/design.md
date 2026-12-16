@@ -261,7 +261,7 @@ Postgres enforces timeouts only at interrupt checkpoints, so Kyber guards the pl
 
 ### Serial-worker limits and delay floors
 
-Because one serial worker serves a database, a query just under `kyber.rerun_timeout` delays other queries while it executes:
+Because one serial worker serves a database, a query just under `kyber.rerun_timeout` delays other queries while it executes, unless [a helper](#runs-in-helpers) runs it:
 
 - **Latency under slow neighbors:** measured alongside 700 ms queries under continuous writes, a cheap query's median stayed at 1 ms with 1 or 5 slow queries, rose to 600 ms from 10 onward (once slow queries saturated the worker), and had a worst wait of ~1.4 s with 20 slow queries (two runs, not their sum). Setting `kyber.rerun_timeout = 0` removes the 10 s cap—a 30 s rerun stalls the entire database for 30 s, showing no error a plain query would not raise.
 - **Per-subscription delay floors:** a query deferred for more than 50 ms by its CPU share or a lock holds back only its own subscriptions. The worker publishes overall progress alongside per-subscription and per-channel floors; the driver passes its subscription ID to `kyber.next` for `sync()` and `awaitTxId()`, preventing unrelated queries from waiting (1–2 ms on Postgres 18 vs. 4.0 s without floors behind a 3.6 s deferred query). Clients not naming a subscription use their channel's floor, as do deferred subscriptions past the 512-entry database floor cap.
@@ -584,7 +584,7 @@ All delivery queues live in a single server-wide dynamic shared memory area with
 
 | | |
 | --- | --- |
-| What holds it | One dynamic shared memory area for the server, made at its first subscription and growing on use. A server that preloads kyber and runs no live query reserves 722 kB more at startup than it would otherwise (739,456 bytes of its fixed shared memory measured on 18, nearly all of it three tables: one of databases, `kyber.max_databases`, 32 by default, at 7,616 bytes each with its sweeper's, its queue of coalesced writes and its last proof, one of 8,192 places for transactions of coalesced writes, at 32 bytes each, and one of 4,096 places for transactions of tracked tables' rows, at 56 bytes each), and maps nothing; one that does not preload it reserves nothing, and takes that much at the first subscription |
+| What holds it | One dynamic shared memory area for the server, made at its first subscription and growing on use. A server that preloads kyber and runs no live query reserves 751 kB more at startup than it would otherwise (768,896 bytes of its fixed shared memory measured on 18, nearly all of it three tables: one of databases, `kyber.max_databases`, 32 by default, at 8,536 bytes each with its sweeper's, its queue of coalesced writes and its last proof, one of 8,192 places for transactions of coalesced writes, at 32 bytes each, and one of 4,096 places for transactions of tracked tables' rows, at 56 bytes each), and maps nothing; one that does not preload it reserves nothing, and takes that much at the first subscription |
 | The limit | `kyber.delivery_memory`, 64 MB by default (`SIGHUP`): what bodies may hold in the area, over every database. The area maps at most twice that, since it grows by doubling and a large body needs one piece. A channel, one client process's, may hold a quarter of the limit |
 | A channel past its share | Evicted, as a channel silent for a lease is: its bodies are freed, its subscriptions dropped, and its next `kyber.next` says `{"expired":true}`, once, so the client subscribes again and gets each result whole, as a resync. A client reads on more than one connection, so a position's row names the lease the channel began when it last lost one: a `sync()` that reads it before the notice arrives subscribes again rather than take the position. No other channel notices |
 | A first result | Waits for its channel's room, and does not hold back the position others wait for. A client subscribing to more than a channel holds gets its results as fast as it reads them |
@@ -793,7 +793,7 @@ Running `CREATE EXTENSION kyber` is the entire install once the extension files 
 
 | | Without the preload | Preloaded |
 | --- | --- | --- |
-| Shared memory | The same at the first subscription, with `kyber.max_databases` at its default, since it is a setting of the preload: the DSM registry from Postgres 17, and before it a segment of its own, whose handle takes 4 bytes of the room a server keeps spare | 722 kB at startup |
+| Shared memory | The same at the first subscription, with `kyber.max_databases` at its default, since it is a setting of the preload: the DSM registry from Postgres 17, and before it a segment of its own, whose handle takes 4 bytes of the room a server keeps spare | 751 kB at startup |
 | Commit wake-up | The condition variable a logical walsender sleeps on, which every WAL flush broadcasts, from Postgres 16 with `max_wal_senders` above 0. Otherwise it looks every 10 ms | A callback in each committing session, and the same condition variable |
 | Before a probe | Flushes whatever WAL is not yet flushed, since no session counts its commits with `synchronous_commit = off`, whose record can be visible before it is flushed; nothing to flush costs nothing | Flushes only when a session has committed so since the last flush |
 | Idle exit | 5 s | 60 s |
@@ -1061,6 +1061,38 @@ Because parallel workers bypass the leader's executor hooks, any scan below a `G
 - **User-defined functions:** parallel workers would execute database functions unobserved, so any parallel plan calling one is replanned serially (built-in query-running functions are already parallel-unsafe).
 - **Always serial:** families and probes (since `Gather` distributes parameters once at startup), delta-path verification checks (comparing against serial order), and runs seeding the delta path.
 - **Accounting, worker pool, and standbys:** parallel runs count all workers' time toward `kyber.rerun_max_share`, enforce `kyber.max_result_rows` as rows arrive, and draw from `max_parallel_workers` and `max_worker_processes` (falling back to serial if none are free). The `kyber.server()` function reports `parallel_runs`, and on a standby a recovery conflict cancels the workers with the run and retries it.
+
+## Runs in helpers
+
+One worker decodes commits, runs queries and queues results in turn, so a 150 ms run makes every other live query of the database up to 150 ms late. Set `kyber.rerun_helpers` to the number of processes that may take such runs, 1 to 16, and the worker hands them over and carries on. It is 0 by default, where the worker makes every run itself.
+
+| What else the database is doing | Worker alone, p50 / p95 / p99 | With 4 helpers |
+| --- | --- | --- |
+| 1 live query that takes 148 ms to run, its table written twice a second | 0 / 70 / 130 ms | 0 / 1 / 1 ms |
+| 8 of them | 52 / 136 / 144 ms | 0 / 1 / 1 ms |
+| The checks of 8 such queries on the delta path, every 5 s | 0 / 18 / 50 ms | 0 / 1 / 1 ms |
+| 8 clients subscribing at once, each to 5 queries that take 350 ms to run | 657 / 1,432 / 1,502 ms | 0 / 1 / 2 ms |
+
+That is how late 300 one-row live queries hear of their changes, from a write's own clock to the client, on Postgres 18.7 and an 8-core Arm machine at 100 to 200 writes a second. The 8 clients in the last row have all 40 first results after 3.5 s with helpers, and 14.1 s without.
+
+A helper gives the result the worker's own run would have given:
+
+- **What it runs:** first runs, reruns and [checks](#the-delta-path) that take `kyber.rerun_helper_ms` (10 ms) or more. A statement with no run yet starts in the worker, which stops it at 10 ms and hands it over.
+- **Snapshot and identity:** the helper imports the worker's snapshot, and runs as the query's role under its settings.
+- **Commits meanwhile:** the worker keeps the rows of the commits it decodes, up to 16 MB, and holds them against the read set the helper returns. One that reached the query runs it again or takes its delta path, and one that did not costs nothing. Past 16 MB, a commit to any table the query read runs it again.
+- **Delivery:** results leave through the worker, in commit order for each query. While a helper has a query, only its own subscriptions wait, as for one its share puts off.
+
+Some work stays in the worker: probes, the states kept for aggregates, every run on the commit ring, and any run handed over before decoding has caught up with its snapshot.
+
+| What happens to a helper | What happens to its query |
+| --- | --- |
+| Its run passes `kyber.rerun_timeout`, or `pg_cancel_backend` cancels it | The live query ends, as in the worker |
+| It takes no notice of the timeout for 10 s more | The helper ends, and the query is refused from then on; the worker carries on |
+| It is terminated, or has no memory for the result | The worker makes the query's runs for the next minute |
+| A table the query read is altered during the run | The result is dropped and the query runs again, in the worker after two in a row |
+| A standby's replay cancels the run | The query runs again, in the worker after two in a row |
+
+Each helper takes one of `max_worker_processes`, keeps plans and caches of its own outside `kyber.max_worker_memory`, and ends after a minute with nothing to run. It is a `kyber helper` in `pg_stat_activity`, and `kyber.server()` counts `helpers`, `helper_runs`, `helper_checks` and `helper_drops`.
 
 ## Matching at scale
 

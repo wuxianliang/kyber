@@ -108,8 +108,8 @@ allowed_skip='\(KYBER_FAULTS\) \([0-9.]+m?s\) # kyber was built without -DKYBER_
 [ "$major" -lt 17 ] && allowed_skip="$allowed_skip|test module xid_wraparound is not installed"
 [ "$preload" = 1 ] || allowed_skip="$allowed_skip|only through the preload's shared memory"
 [ "$preload" = 1 ] || [ "$major" -ge 16 ] || allowed_skip="$allowed_skip|not preloaded, the worker finds a commit by looking every 10 ms"
-# A bound on the keys logical decoding's read sets learn from inserts, which the commit ring learns none of, and the groups an aggregate over joins keeps on logical decoding alone, whose moves and reads only there are counted.
-[ "${KYBER_CI_RING:-0}" = 1 ] && allowed_skip="$allowed_skip|the commit ring matches no read set by key|counted on logical decoding"
+# A bound on the keys logical decoding's read sets learn from inserts, which the commit ring learns none of, the runs in helper processes, which its worker hands to none, and the groups an aggregate over joins keeps on logical decoding alone, whose moves and reads only there are counted.
+[ "${KYBER_CI_RING:-0}" = 1 ] && allowed_skip="$allowed_skip|the commit ring matches no read set by key|counted on logical decoding|the commit ring's worker makes every run itself"
 # The build with faults planted runs every test written with faultsTest, which names it and skips it on a release build. A test that asked for the build itself ran nowhere unless its name happened to say so, as a test of a planted decoding error ran nowhere, broken, until 2026-12-13: a release build's skip of any other kind fails the run.
 
 # Runs test files one at a time, into <logs>/<name>.log; prints what failed; says what is wrong with the run, if anything, in <logs>/<name>.verdict, a line each.

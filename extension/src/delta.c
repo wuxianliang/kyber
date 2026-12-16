@@ -178,6 +178,7 @@ struct DeltaPlan
 {
 	MemoryContext cxt;
 	uint64		gen;			/* tells this classification from any other */
+	uint64		print;			/* what it says, as another process can compare it (kyber_delta_fingerprint); 0 until asked */
 	/* What it was made from: the plan and the plan cache's analysis of it, which it serves while they last; NULL for a fresh parse's, tied to the kept plan the first time a batch finds that plan's analysis the same */
 	SPIPlanPtr	plan;
 	List	   *queries;		/* the plan source's query list when last found the same */
@@ -3840,6 +3841,58 @@ kyber_delta_same(DeltaPlan *a, DeltaPlan *b)
 			return false;
 	}
 	return true;
+}
+
+/* What a classification says, hashed: another process that classified the same statement from the same catalogs made the same, so that rows it seeded serve here (kyber_delta_same). */
+uint64
+kyber_delta_fingerprint(DeltaPlan *p)
+{
+	StringInfoData b;
+	int			s;
+	int			i;
+
+	if (p->print != 0)
+		return p->print;
+	initStringInfo(&b);
+	appendStringInfo(&b, "%u %u %d %d %d %d %d %d %d %d %d %d %d %d %d %d;", p->relid, p->keyindex, p->keyless, p->grouped, p->windowed, p->old_keyed, p->maintain != NULL, p->outer, p->outer_cte, p->rtindex, p->nkeys, p->ndriving, p->visible_ncols, p->ncols, p->nsort, p->nsec);
+	appendBinaryStringInfo(&b, (char *) p->driving, sizeof(Oid) * p->ndriving);
+	appendBinaryStringInfo(&b, (char *) p->keyatts, sizeof(AttrNumber) * p->nkeys);
+	appendBinaryStringInfo(&b, (char *) p->keytypes, sizeof(Oid) * p->nkeys);
+	for (i = 0; i < p->desc->natts; i++)
+		appendStringInfo(&b, "%u/%d,", TupleDescAttr(p->desc, i)->atttypid, TupleDescAttr(p->desc, i)->atttypmod);
+	for (s = 0; s < p->nsec; s++)
+	{
+		DeltaSecondary *c = &p->sec[s];
+
+		appendStringInfo(&b, ";%u %u %d %d %d %d %d %d %d %d ", c->relid, c->keyindex, c->rtindex, c->nkeys, c->nrels, c->sublink, c->arm, c->union_key, c->ncorr, c->corr_logged);
+		appendBinaryStringInfo(&b, (char *) c->rels, sizeof(Oid) * c->nrels);
+		appendBinaryStringInfo(&b, (char *) c->keyatts, sizeof(AttrNumber) * c->nkeys);
+		appendBinaryStringInfo(&b, (char *) c->corratts, sizeof(AttrNumber) * c->ncorr);
+	}
+	appendStringInfoString(&b, nodeToString(p->query));
+	p->print = hash_bytes_extended((const unsigned char *) b.data, b.len, 0) | 1;
+	pfree(b.data);
+	return p->print;
+}
+
+uint32
+kyber_delta_marks(DeltaPlan *p)
+{
+	return p->learned.marks;
+}
+
+void
+kyber_delta_add_marks(DeltaPlan *p, uint32 marks)
+{
+	p->learned.marks |= marks;
+}
+
+/* How each row's sort value `k` is held. */
+void
+kyber_delta_sort_layout(DeltaPlan *p, int k, int16 *len, bool *byval)
+{
+	*len = p->target_len[p->sortcol[k]];
+	*byval = p->target_byval[p->sortcol[k]];
 }
 
 /* A classification takes over another's identity: rows seeded under the old serve under the new, which says the same, and everything runs and probes found of the old holds for it (DeltaLearned). */

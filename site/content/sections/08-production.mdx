@@ -13,9 +13,10 @@ Kyber runs inside your Postgres server. Only a superuser can change these settin
 | `kyber.max_result_rows`, `kyber.max_result_bytes` | 100,000 rows, 8 MB | Max size of a single live query result |
 | `kyber.delivery_memory` | `64MB` | Server-wide shared memory for unread batches; slow clients past 25% are evicted and resync |
 | `kyber.rerun_max_share` | `10` (10%) | Max worker CPU share per live query (a 100 ms query waits 900 ms before rerunning) |
+| `kyber.rerun_helpers` | `0` | Processes that run the queries of 10 ms or more beside the worker, at most 16, so no other live query waits for them |
 | `kyber.delta_path` | `on` | Toggle single-table key probing; set `off` to always run queries whole |
 
-Per-database worker settings can also be set with `ALTER DATABASE … SET`; server-wide `kyber.delivery_memory` is configured at the server level only. Also check Postgres's own limits: `max_worker_processes` and `max_replication_slots` need one extra worker and one slot per database with active live queries, plus one server-wide flusher for [loss windows](#loss-windows) and one launcher plus one sweeper per database for [expiry](#expiry-and-connections) or [coalesced writes](#coalesced-writes). Set `max_slot_wal_keep_size` to bound WAL retention if a worker falls behind.
+Per-database worker settings can also be set with `ALTER DATABASE … SET`; server-wide `kyber.delivery_memory` is configured at the server level only. Also check Postgres's own limits: `max_worker_processes` and `max_replication_slots` need one extra worker and one slot per database with active live queries, plus one per [helper](https://github.com/reylosql/kyber/blob/main/docs/design.md#runs-in-helpers) at work, one server-wide flusher for [loss windows](#loss-windows) and one launcher plus one sweeper per database for [expiry](#expiry-and-connections) or [coalesced writes](#coalesced-writes). Set `max_slot_wal_keep_size` to bound WAL retention if a worker falls behind.
 
 ### Access control and per-role bounds
 

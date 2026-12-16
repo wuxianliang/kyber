@@ -54,6 +54,8 @@ int			kyber_rerun_delay_warn_after = 5000;
 
 /* The most of the worker's time one query's reruns may take, in percent; 100 for no limit. */
 int			kyber_rerun_max_share = 10;
+int			kyber_rerun_helpers = 0;
+int			kyber_rerun_helper_ms = 10;
 bool		kyber_deliver_together = true;
 /* The shortest time between two deliveries of one live query, in milliseconds; 0 for none. */
 int			kyber_throttle = 0;
@@ -144,7 +146,7 @@ _PG_init(void)
 	if (process_shared_preload_libraries_in_progress)
 		DefineCustomIntVariable("kyber.max_databases",
 								"How many databases may have a worker for live queries at once.",
-								"Each takes a little over 2 kB of shared memory at startup whether it is used or not, and a running worker takes one of max_worker_processes.",
+								"Each takes about 9 kB of shared memory at startup whether it is used or not, and a running worker takes one of max_worker_processes.",
 								&kyber_max_databases, 32, 1, 4096, PGC_POSTMASTER, 0, NULL, NULL, NULL);
 	DefineCustomBoolVariable("kyber.worker",
 							 "Whether live queries run inside this server.",
@@ -178,6 +180,14 @@ _PG_init(void)
 							"The most of the worker's time one live query's reruns may take, in percent; 100 for no limit.",
 							"After a rerun, the query waits until this share holds: at 10, a rerun that took 100 ms runs again no sooner than 900 ms later, however many commits reached it. One whose reruns take under 1 ms waits only while another query waits for the worker. Where Linux reports it, a rerun is charged without the time the machine kept the worker from the CPU. The worker reads it when it starts and at a reload.",
 							&kyber_rerun_max_share, 10, 1, 100, PGC_SUSET, 0, NULL, NULL, NULL);
+	DefineCustomIntVariable("kyber.rerun_helpers",
+							"The most processes beside its worker that run one database's expensive live queries; 0 for none.",
+							"A run that takes 10 ms or more goes to one of these, so that no other live query waits for it. Each starts when one is needed, takes one of max_worker_processes and ends after a minute with nothing to run. The worker reads it when it starts and at a reload.",
+							&kyber_rerun_helpers, 0, 0, 16, PGC_SUSET, 0, NULL, NULL, NULL);
+	DefineCustomIntVariable("kyber.rerun_helper_ms",
+							"How long a run of a live query must take for its next to go to one of kyber.rerun_helpers, and how long the worker runs one before it hands it over; 0 for every run.",
+							NULL,
+							&kyber_rerun_helper_ms, 10, 0, 60000, PGC_SUSET, GUC_UNIT_MS, NULL, NULL, NULL);
 	DefineCustomBoolVariable("kyber.deliver_together",
 							 "Whether a live query subscribed under it waits for the other live queries one commit reached on its client, so that the client sees the commit in all of them at once.",
 							 "Read as kyber.subscribe runs, from its session or from its settings. Off, the query delivers each commit as soon as its result is ready, and no other query waits for it.",

@@ -307,7 +307,7 @@ describe("the delta path's hazards", { skip }, () => {
     try {
       // The next run naps for two seconds, which the commit that asks for it sets off.
       await sql.query("update lw_nap set s = 2");
-      const running = `select 1 from pg_stat_activity where datname = current_database() and backend_type = 'kyber worker' and state = 'active' and query like '%lw_nap()%'`;
+      const running = `select 1 from pg_stat_activity where datname = current_database() and backend_type like 'kyber %' and state = 'active' and query like '%lw_nap()%'`;
       for (const until = Date.now() + 10_000; (await sql.query(running)).length === 0 && Date.now() < until; ) await sleep(10);
       assert.equal((await sql.query(running)).length, 1, "the run is under way");
       // Transactions that end while it runs, more than the worker looks up one by one, and a row its snapshot does not show and its WatchLocks come too late for.

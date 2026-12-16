@@ -223,6 +223,7 @@ Change `kyber.*` GUCs as a superuser via `ALTER SYSTEM SET ...` plus `SELECT pg_
 | `kyber.delivery_memory` | `64 MB` | Server-wide shared memory for unread batches; slow clients past 25% evict and resync |
 | `kyber.rerun_max_share` | `10` (10%) | Max worker CPU share per live query; prevents one hot query from starving others |
 | `kyber.rerun_lock_timeout` | `50 ms` | Keeps reruns from queueing behind migrations (`ALTER TABLE`) |
+| `kyber.rerun_helpers` | `0` | Processes (at most 16) that run the queries of 10 ms or more beside the worker, so no other live query waits for them |
 | `max_worker_processes`, `max_replication_slots` | Postgres defaults | Reserve 1 worker and 1 slot per active database, plus 1 flusher (loss windows) and 1 launcher plus 1 sweeper/db (expiry or coalesced writes) |
 | `max_slot_wal_keep_size` | `-1` (unlimited) | Always set a cap so a stalled worker drops its slot instead of filling the disk |
 

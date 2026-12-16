@@ -128,6 +128,7 @@
 #include "replication/logicalctl.h"
 #endif
 #include "storage/condition_variable.h"
+#include "storage/dsm.h"
 #if PG_VERSION_NUM >= 170000
 #include "storage/dsm_registry.h"
 #endif
@@ -314,9 +315,36 @@ typedef struct Progress
 	uint64		floors;			/* published with exactly this set of exceptions */
 } Progress;
 
+/* A process that runs a database's expensive live queries beside its worker, which hands it each run and its snapshot, and registers and delivers what comes back (offload). */
+#define KYBER_HELPERS_MAX 16
+typedef enum HelperState
+{
+	HELPER_NONE,
+	HELPER_STARTING,
+	HELPER_IDLE,
+	HELPER_ASKED,				/* a request is there: the worker waits for its snapshot to be taken up before its own transaction ends */
+	HELPER_RUNNING,
+	HELPER_DONE					/* a reply is there */
+} HelperState;
+
+typedef struct KyberHelper
+{
+	pid_t		pid;
+	Latch	   *latch;
+	pg_atomic_uint32 state;
+	dsa_pointer request;
+	dsm_handle	reply;			/* a segment of the helper's own, which it lets go of once the worker has read it */
+	uint64		overran;		/* the key's hash of the query whose run ended it; 0 for none */
+	bool		leave;			/* a database's worker found no slot of max_worker_processes: a helper with nothing to do gives its own up */
+} KyberHelper;
+
 typedef struct KyberDb
 {
 	Oid			dboid;
+	KyberHelper helpers[KYBER_HELPERS_MAX];
+	uint64		helper_runs;	/* runs a helper made */
+	uint64		helper_drops;	/* and those whose result could not be used: an invalidation, a standby's replay or the want of room met them */
+	uint64		helper_checks;	/* checks a helper made */
 	pid_t		pid;
 	bool		starting;
 	uint64		launched;		/* counts the workers launched for this slot: `starting` is the latest's, which a launcher, or a worker that never had the slot, gives up only for its own */
@@ -417,7 +445,7 @@ typedef struct KyberDb
  * each new session, beside a worker still running the old one, so a session checks this before it trusts the
  * segment. Preloaded, every process has the library the server started with.
  */
-#define KYBER_SHARED_VERSION 13
+#define KYBER_SHARED_VERSION 14
 
 typedef struct KyberShared
 {
@@ -459,7 +487,11 @@ init_shared(KyberShared *s)
 	pg_atomic_init_u64(&s->claims, 1);
 	for (i = 0; i < kyber_max_databases; i++)
 	{
+		int			h;
+
 		ConditionVariableInit(&s->dbs[i].cv);
+		for (h = 0; h < KYBER_HELPERS_MAX; h++)
+			pg_atomic_init_u32(&s->dbs[i].helpers[h].state, HELPER_NONE);
 		pg_atomic_init_u64(&s->dbs[i].client_seen, 0);
 		/* Counted for the server's life, whichever database holds the slot: a probe compares them, never reads them alone. */
 		pg_atomic_init_u64(&s->dbs[i].async_started, 0);
@@ -598,6 +630,7 @@ require_shared(void)
 }
 
 static KyberDb *my_db = NULL;
+static KyberHelper *my_helper = NULL;	/* this process is one */
 /* Which launch of its slot this worker is (KyberDb.launched), from its launcher. */
 static uint64 my_launch = 0;
 
@@ -715,6 +748,9 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->nsubs = 0;
 	db->reruns = 0;
 	db->parallel_runs = 0;
+	db->helper_runs = 0;
+	db->helper_drops = 0;
+	db->helper_checks = 0;
 	db->conflicts = 0;
 	db->replay_waits = 0;
 	db->replay_misses = 0;
@@ -946,6 +982,26 @@ await_worker(KyberDb *db, BackgroundWorkerHandle *handle, uint64 launched)
 	}
 }
 
+/* Every helper with nothing to do, in every database, ends: its process takes one of the slots a database's worker needs. */
+static void
+ask_helpers_to_leave(void)
+{
+	int			i;
+	int			k;
+
+	for (i = 0; i < kyber_max_databases; i++)
+		for (k = 0; k < KYBER_HELPERS_MAX; k++)
+		{
+			KyberHelper *h = &shared->dbs[i].helpers[k];
+
+			if (pg_atomic_read_u32(&h->state) == HELPER_IDLE && h->latch != NULL)
+			{
+				h->leave = true;
+				SetLatch(h->latch);
+			}
+		}
+}
+
 static KyberDb *
 ensure_worker(void)
 {
@@ -965,7 +1021,7 @@ again:
 		ereport(ERROR,
 				(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
 				 errmsg("live queries are running in %d databases, the most kyber.max_databases allows", kyber_max_databases),
-				 errhint("Close them in a database with none to spare, or raise kyber.max_databases and restart: each takes a little over 2 kB of shared memory, and a worker, so max_worker_processes must allow for it too.")));
+				 errhint("Close them in a database with none to spare, or raise kyber.max_databases and restart: each takes about 9 kB of shared memory, and a worker, so max_worker_processes must allow for it too.")));
 	pg_atomic_write_u64(&db->client_seen, (uint64) GetCurrentTimestamp());
 	if (!launch)
 		outcome = await_worker(db, NULL, 0);
@@ -1004,6 +1060,7 @@ again:
 			 */
 			if (full_until == 0)
 				full_until = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), 2000);
+			ask_helpers_to_leave();
 			if (GetCurrentTimestamp() < full_until)
 			{
 				(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 50, PG_WAIT_EXTENSION);
@@ -2395,6 +2452,14 @@ kyber_server(PG_FUNCTION_ARGS)
 #else
 	appendStringInfoString(&s, ",\"gear\":1,\"core_hooks\":false");
 #endif
+	{
+		int			nhelpers = 0;
+		int			i;
+
+		for (i = 0; db && i < KYBER_HELPERS_MAX; i++)
+			nhelpers += copy.helpers[i].pid != 0;
+		appendStringInfo(&s, ",\"helpers\":%d,\"helper_runs\":" UINT64_FORMAT ",\"helper_drops\":" UINT64_FORMAT ",\"helper_checks\":" UINT64_FORMAT, nhelpers, copy.helper_runs, copy.helper_drops, copy.helper_checks);
+	}
 	kyber_tick_json(&s);
 	kyber_sweep_json(&s);
 	kyber_coalesce_json(&s);
@@ -2513,6 +2578,10 @@ typedef struct LiveQuery
 	dlist_node	dirty_node;		/* its place on the dirty queue */
 	uint64		queued;			/* when it joined the queue */
 	bool		dead;
+	int			job;			/* the helper its run is with, from 1; 0 for none */
+	bool		job_swept;		/* a catalog sweep reached it meanwhile: the result answers the commits it shows, and it runs again */
+	TimestampTz runs_here;		/* a helper ended before it was done, or had no memory for its reply: its runs are the worker's until then */
+	int			drops;			/* the results of a helper's in a row that could not be used, as something changed what they read (run_moves) */
 	bool		seeds_over;		/* its rows' keys and sort values would take the worker past kyber.max_worker_memory: it runs, holding its hashes alone */
 	bool		wide;			/* its next run alone may be planned in parallel: its last read every table whole, or ran in parallel losing no keys (run_attempt) */
 	TimestampTz not_before;		/* dirty, it does not run again until then */
@@ -2632,6 +2701,9 @@ typedef struct DeltaQuery
 	dlist_node	owed_node;
 	TimestampTz check_since;	/* when the check owed, or under way, came due: what it may still give way to commits for is measured from here */
 	uint64		check_from;		/* a check stopped before its run could say what met it: the invalidations counted as it began, which its next check judges from; 0 for none */
+	int			check_job;		/* a helper checks it: the job's number, from 1; 0 for none */
+	bool		check_waits;	/* owed, and every helper that may check is busy: it waits for one to be done */
+	bool		check_here;		/* its next check is the worker's own: a helper's found a difference, or ended before it could say */
 	bool		scrub_had_check;	/* the scrub took it off the queue of checks to come, to which a scrub that gives way returns it */
 	RowHash    *others;			/* what its read set holds beside its driving table, as read at once by a run or a probe */
 	int			nothers;
@@ -2700,6 +2772,7 @@ typedef struct KeptPlan
 	int			whole_turns;	/* its queries' turns in a row on the path whose commits changed every row they held, where a run cost little more than probing them */
 	bool		resting;		/* off the path for now: its queries run, and their runs seed nothing */
 	int			partial_runs;	/* resting, its runs in a row whose commits left a row of the result as it was */
+	double		run_ms;			/* how long the last run of any of its queries took; 0 before one */
 	TimestampTz rest_since;		/* when it went to rest */
 	/* What its statement calls, as of its last fresh parse (kyber_query_calls): a function's message reaches its queries only where it is for one of these, or for a function of one of their names (functions_reach). Not known, every such message does. */
 	bool		calls_known;
@@ -4361,9 +4434,12 @@ kyber_invalidations_seen(void)
  * count as ever; emptying itself calls the callbacks as if the queue had overflowed, which must not
  * read as a catalog change.
  */
+static uint64 caches_emptied = 0;	/* how often, for the helpers to follow (HelperRequest.caches) */
+
 static void
 empty_caches(void)
 {
+	caches_emptied++;
 	SetCurrentStatementStartTimestamp();
 	StartTransactionCommand();
 	emptying_caches = true;
@@ -4376,6 +4452,7 @@ empty_caches(void)
 void
 kyber_empty_caches_in_replay(void)
 {
+	caches_emptied++;
 	emptying_caches = true;
 	InvalidateSystemCaches();
 	emptying_caches = false;
@@ -4908,6 +4985,8 @@ delta_forget(LiveQuery *q)
 }
 
 /* A query leaves the delta path, or goes. */
+static void offload_check_cancel(LiveQuery *q);
+
 static void
 delta_leave(LiveQuery *q)
 {
@@ -4923,6 +5002,7 @@ delta_leave(LiveQuery *q)
 		dlist_delete(&d->check_node);
 	if (d->owed)
 		dlist_delete(&d->owed_node);
+	offload_check_cancel(q);
 	if (d->in_rounds)
 		dlist_delete(&d->rounds_node);
 	if (d->suspect)
@@ -5185,6 +5265,8 @@ static void ring_pending_list(LiveQuery *q);
 static void ring_pending_unlist(LiveQuery *q);
 #endif
 
+static void offload_cancel(LiveQuery *q);
+
 /* A query and every subscription on it. */
 static void
 drop_query(LiveQuery *q)
@@ -5207,6 +5289,7 @@ drop_query(LiveQuery *q)
 			hash_search(keys, &hash, HASH_REMOVE, NULL);
 	}
 	clear_dirty(q);
+	offload_cancel(q);
 #if HAVE_KYBER_CORE
 	clear_settle(q);
 #endif
@@ -8916,11 +8999,15 @@ query_share(LiveQuery *q)
 	return tighter(tighter(kyber_rerun_max_share, q->rerun_share), rs ? rs->rerun_share : 0);
 }
 
+/* How long the worker runs a query before a helper takes it, in ms (run_alone); 0 for as long as it takes. */
+static int	run_cap_ms = 0;
+
 /* Its limits, and with `cap_ms` above 0 no longer than that. */
 static void
 arm_rerun_limits_within(LiveQuery *q, int cap_ms)
 {
 	int			ms = query_timeout(q);
+	int			overran_ms;
 
 	rerun_limit_name = "kyber.rerun_timeout";
 	rerun_capped = false;
@@ -8929,11 +9016,15 @@ arm_rerun_limits_within(LiveQuery *q, int cap_ms)
 		ms = StatementTimeout;
 		rerun_limit_name = "statement_timeout";
 	}
+	overran_ms = ms;
 	if (cap_ms > 0 && (ms == 0 || cap_ms < ms))
 	{
 		ms = cap_ms;
 		rerun_limit_name = "a probe's bound";
 		rerun_capped = true;
+		/* A run stopped for a helper to take may go on past a cancel it caught, as long as its own limit lets it. */
+		if (run_cap_ms == 0)
+			overran_ms = ms;
 	}
 	rerun_query = q;
 	rerun_limit_ms = ms;
@@ -8953,16 +9044,23 @@ arm_rerun_limits_within(LiveQuery *q, int cap_ms)
 		timeouts[0].delay_ms = ms;
 		timeouts[1].id = USER_TIMEOUT;
 		timeouts[1].type = TMPARAM_AFTER;
-		timeouts[1].delay_ms = (ms > PG_INT32_MAX - RERUN_GRACE_MS - ms) ? PG_INT32_MAX : ms + Max(ms, RERUN_GRACE_MS);
+		timeouts[1].delay_ms = (overran_ms > PG_INT32_MAX - RERUN_GRACE_MS - overran_ms) ? PG_INT32_MAX : overran_ms + Max(overran_ms, RERUN_GRACE_MS);
 		rerun_deadline = TimestampTzPlusMilliseconds(rerun_started, ms);
-		enable_timeouts(timeouts, 2);
+		enable_timeouts(timeouts, overran_ms > 0 ? 2 : 1);
 	}
 }
 
 static void
 arm_rerun_limits(LiveQuery *q)
 {
-	arm_rerun_limits_within(q, 0);
+	arm_rerun_limits_within(q, run_cap_ms);
+}
+
+/* The run that just failed was stopped for a helper to take. */
+static bool
+run_was_cut(ErrorData *error)
+{
+	return run_cap_ms > 0 && rerun_capped && error != NULL && error->sqlerrcode == ERRCODE_QUERY_CANCELED && rerun_deadline != 0 && GetCurrentTimestamp() >= rerun_deadline;
 }
 
 /*
@@ -9473,10 +9571,15 @@ kyber_settle_unshown(const TransactionId *xip, int nxip, uint64 xmax, uint64 aft
 }
 #endif
 
+/* The run being finished was a helper's, which met a lock's. */
+static bool helper_met_lock = false;
+
 /* The error is the rerun's own lock_timeout, not one a function raised or a NOWAIT that fails at once. */
 static bool
 met_lock_timeout(ErrorData *error, TimestampTz started)
 {
+	if (helper_met_lock)
+		return true;
 	return error != NULL && error->sqlerrcode == ERRCODE_LOCK_NOT_AVAILABLE && rerun_lock_timeout > 0 && TimestampDifferenceExceeds(started, GetCurrentTimestamp(), rerun_lock_timeout);
 }
 
@@ -10516,10 +10619,12 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		enter_role(q, &save_user, &save_sec);
 		apply_settings(q);
 
+		/* The last run's limit, which a refusal is not to be taken for (describe_cancel). */
+		rerun_deadline = 0;
 		if (refused_key != 0 && key_hash(q->key, q->keylen) == refused_key)
 			ereport(ERROR,
 					(errcode(ERRCODE_QUERY_CANCELED),
-					 errmsg("The live query ended kyber's last worker, by taking no notice of kyber.rerun_timeout, by taking its replication slot or by what its functions set (transaction_timeout, exit_on_error), so this one refuses it")));
+					 errmsg("The live query ended kyber's last worker or helper, by taking no notice of kyber.rerun_timeout, by taking its replication slot or by what its functions set (transaction_timeout, exit_on_error), so this one refuses it")));
 		arm_rerun_limits(q);
 		if (using_core_ring)
 			kyber_capture_begin_core();
@@ -11823,6 +11928,7 @@ typedef struct RoomOwed
 	int64		sub;			/* its subscription */
 	int64		query;			/* its query's id */
 	Size		need;			/* its size, as its last run found it; 0 before one */
+	bool		guessed;		/* that is a guess: a helper runs it for the first time */
 } RoomOwed;
 
 static List *room_owed = NIL;
@@ -11840,7 +11946,8 @@ owe_room(MemoryContext batch)
 		LiveQuery  *q = dlist_container(LiveQuery, dirty_node, iter.cur);
 		ListCell   *lc;
 
-		if (!q->held || q->dead)
+		/* One a helper runs is owed its room too: until its first run ends nothing says how much, and a quarter of the area is kept for it. */
+		if ((!q->held && q->job == 0) || q->dead)
 			continue;
 		foreach(lc, q->members)
 		{
@@ -11866,7 +11973,8 @@ owe_room(MemoryContext batch)
 			}
 			o->sub = s->id;
 			o->query = q->id;
-			o->need = q->need;
+			o->guessed = q->job != 0 && q->need == 0;
+			o->need = o->guessed ? kyber_delivery_limit() / 4 : q->need;
 		}
 	}
 	MemoryContextSwitchTo(old);
@@ -12045,9 +12153,10 @@ can_run(LiveQuery *q)
 			continue;
 		/* Beside an older one the area owes room to, it fits only where both do: of a size not known yet, either could take what the other needs. */
 		owed = room_owed_before(q, s);
-		if (owed != NULL && (owed->need == 0 || q->need == 0))
+		if (owed != NULL && (owed->need == 0 || (q->need == 0 && !owed->guessed)))
 			continue;
-		switch (kyber_channel_room(s->channel, s->owner, s->lease, q->need, owed ? owed->need : 0))
+		/* Beside an older one whose size is a guess, the area keeps as much again for this one: of the area alone, since a quarter of it fits no channel that holds anything, and first runs would go one at a time. */
+		switch (kyber_channel_room(s->channel, s->owner, s->lease, q->need, owed ? owed->need + (q->need == 0 ? owed->need : 0) : 0))
 		{
 			case KYBER_ROOM:
 				return true;
@@ -12211,6 +12320,9 @@ wait_latch(long ms, TimestampTz due)
 static TimestampTz
 query_due(LiveQuery *q)
 {
+	/* With a helper: it is due when that is done, which wakes the worker itself. */
+	if (q->job)
+		return PG_INT64_MAX;
 	if (q->throttle_ms > 0 && !q->throttle_fresh && q->throttle_due > q->not_before)
 		return q->throttle_due;
 	return q->not_before;
@@ -12239,7 +12351,7 @@ rerun_deferred(LiveQuery *q, TimestampTz now)
 
 	if (due <= now)
 		return false;
-	if (next_due == 0 || due < next_due)
+	if (!q->job && (next_due == 0 || due < next_due))
 		next_due = due;
 	return true;
 }
@@ -12265,6 +12377,8 @@ charge_rerun(LiveQuery *q, double elapsed_ms, double charged_ms)
 	q->last_charged_ms = charged;
 	q->prev_ms = q->last_ms;
 	q->last_ms = elapsed_ms;
+	if (q->kept)
+		q->kept->run_ms = elapsed_ms;
 	q->lock_deferred = false;
 	run_ms += elapsed_ms;
 	if (share >= 100)
@@ -12903,6 +13017,10 @@ off_the_path(LiveQuery *q)
 {
 	uint64		h;
 	int			i;
+
+	/* The worker said so in what it asked (helper_run). */
+	if (my_helper != NULL)
+		return false;
 
 	if (noff_path < 0)
 	{
@@ -13701,6 +13819,8 @@ owed_checks_take(bool idle)
 		DeltaQuery *d = dlist_container(DeltaQuery, owed_node, iter.cur);
 		LiveQuery  *q = d->query;
 
+		if (d->check_waits)
+			continue;
 		/* None owed for less than the least any waits is due, nor any after it. */
 		if (!idle && !TimestampDifferenceExceeds(d->check_since, now, CHECK_YIELD_MIN_MS))
 			break;
@@ -13809,6 +13929,7 @@ delta_check_judge(LiveQuery *q, LiveResult *result, uint64 before)
 	{
 		if (moved)
 			delta_revalidations++;
+		d->check_here = false;
 		d->rerun = d->lost = true;
 		mark_dirty(q);
 		if (XLogRecPtrIsInvalid(q->pending))
@@ -13835,6 +13956,7 @@ delta_check_judge(LiveQuery *q, LiveResult *result, uint64 before)
 		{
 			d->check_retries = 0;
 			d->scrub_found = false;
+			d->check_here = false;
 			return;
 		}
 	}
@@ -14394,6 +14516,12 @@ take_turn(LiveQuery *q)
 	return turn;
 }
 
+static bool
+query_shows(void *arg, TransactionId xid)
+{
+	return snapshot_shows((LiveQuery *) arg, xid);
+}
+
 /*
  * What a query's run ended in, in a batch's transaction that reads as `snap`: on a failure its subscribers get the reason; else what it read is registered, and each of its subscriptions gets the whole result if it has none yet, else the edits, or only the commits it saw when nothing changed. `elapsed_us` is what the run itself took, `charged_us` that less the time the machine kept the worker from the CPU (undelayed_us), and `cpu_us` the CPU it used.
  */
@@ -14437,6 +14565,7 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 	/* A run in parallel took its workers' time as well as the worker's. */
 	charge_rerun(q, elapsed_us / 1000.0 * (1 + (result ? result->workers : 0)), charged_us / 1000.0 * (1 + (result ? result->workers : 0)));
 	q->lock_waits = 0;
+	q->drops = 0;
 	reruns++;
 	if (result != NULL && result->workers > 0)
 		parallel_runs++;
@@ -14634,6 +14763,9 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 			budget_charge(q);
 		}
 	}
+	/* The commits decoded while a helper ran it, whose rows were kept for this. Before anything goes out, as report_recent's are. */
+	if (!using_core_ring && dctx != NULL)
+		kyber_decoder_replay(dctx, q->id, query_shows, q);
 	one_whole = (SharedBody) NO_SHARED_BODY;
 	one_edit = (SharedBody) NO_SHARED_BODY;
 	foreach(mc, q->members)
@@ -14706,7 +14838,23 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 		q->need = 0;
 }
 
+/* The wait for a helper to take a snapshot up took the latch, which a commit may have set. */
+static bool handed_latch = false;
+static bool handed = false;
+
+#if PG_VERSION_NUM >= 160000
+/* How many batches in a row on a standby an expensive run waited for one whose snapshot it can be handed over at. */
+#define HANDOVER_WAITS 4
+static int	handover_waits = 0;
+#endif
+static bool check_turn(LiveQuery *q);
+static bool run_moves(LiveQuery *q);
+static bool offload(LiveQuery *q, Snapshot snap);
+static void forget_kept_plans(bool targeted);
+
 /* Runs one query on its own, in its turn. `snap` is the batch's, which a standby's run replaces. Its result, in `run`, is NULL for a run that failed. */
+static void note_slow_statement(LiveQuery *q);
+
 static LiveResult *
 run_alone(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 {
@@ -14726,8 +14874,34 @@ run_alone(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 	pgstat_report_activity(STATE_RUNNING, q->query);
 	delay_started = run_delay_us();
 	INSTR_TIME_SET_CURRENT(run_time);
+	run_cap_ms = run_moves(q) ? kyber_rerun_helper_ms : 0;
 	result = run_one(q, run, &readset, &error);
 	*snap = batch_snapshot;
+	if (result == NULL && run_was_cut(error))
+	{
+		/* Its turn goes back to it, and the run to a helper, which starts it over. */
+		run_cap_ms = 0;
+		q->txids = turn.txids;
+		q->pending = turn.pending;
+		if (q->delta)
+			q->delta->rerun = q->delta->lost = true;
+		mark_dirty(q);
+		q->dirty_since = turn.dirty_since;
+		q->last_ms = kyber_rerun_helper_ms;
+		note_slow_statement(q);
+		if (offload(q, *snap))
+		{
+			handed |= q->job > 0;
+			return NULL;
+		}
+		turn = take_turn(q);
+		error = NULL;
+		resetStringInfo(&readset);
+		INSTR_TIME_SET_CURRENT(run_time);
+		result = run_one(q, run, &readset, &error);
+		*snap = batch_snapshot;
+	}
+	run_cap_ms = 0;
 #ifdef KYBER_FAULTS
 	/* A machine short of cores, as a test makes one: the worker stops, and the time counts as run delay. */
 	if (kyber_preempt_pause > 0)
@@ -14748,6 +14922,1439 @@ run_alone(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 		parallel_us += INSTR_TIME_GET_MICROSEC(run_ended) * result->workers;
 	finish_run(q, turn, result, error, &readset, run_started, INSTR_TIME_GET_MICROSEC(run_ended), undelayed_us(INSTR_TIME_GET_MICROSEC(run_ended), delay_started), worker_cpu_us() - cpu_started, *snap, wrote);
 	return result;
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * Expensive runs, in processes of their own
+ */
+
+/* How many statements a helper is remembered to have run. */
+#define HELPER_RECALLS 16
+
+/* A run handed to a helper: the query, the snapshot it runs at, and the invalidations counted as it was handed over. */
+typedef struct HelperJob
+{
+	int64		query;			/* 0 for none */
+	SnapshotData snap;
+	uint64		seen;
+	uint64		keep_from;		/* the commits decoded since are kept with their rows until it is done (kyber_decoder_keep) */
+	BackgroundWorkerHandle *handle;
+	bool		taken;			/* the helper has taken up the snapshot */
+	bool		check;			/* a check: the query goes on taking changes while it runs */
+	uint64		recent[HELPER_RECALLS];	/* the last statements the helper ran, whose plans it keeps (statement_hash): a run of one goes to it first */
+	int			nrecent;
+} HelperJob;
+
+static HelperJob jobs[KYBER_HELPERS_MAX];
+static int	jobs_out = 0;
+static int	checks_out = 0;		/* those of them that are checks */
+/* KyberDb's of the same names */
+static uint64 helper_runs = 0;
+static uint64 helper_drops = 0;
+static uint64 helper_checks = 0;
+static bool helper_awaited = false;	/* a run or a check waits for a helper to be free */
+
+/* How long the worker runs a query itself after a helper ended before it was done with it. */
+#define RUNS_HERE_MS 60000
+/* How many results of a helper's in a row may go unused before the worker makes the query's next run itself. */
+#define HELPER_DROPS 2
+/* How long the worker waits for a helper to take up the snapshot it handed over, which is its transaction's: a helper too late for it says so. */
+#define HANDOVER_MS 100
+
+typedef struct HelperRequest
+{
+	int64		query;
+	PGPROC	   *source;			/* whose transaction holds the snapshot's xmin until the helper's does */
+	uint64		row_key[2];
+	uint64		caches;			/* how often the worker has emptied its caches: a helper that has not since does too, its functions' own plans with them */
+	TimestampTz lock_wary_until;
+	Oid			role;
+	int			max_rows;
+	int			max_bytes;
+	int			rerun_timeout;
+	int			rerun_share;
+	int			nparams;
+	int			nsettings;
+	bool		wide;
+	bool		seeds;			/* its rows are to be seeded for the delta path */
+	bool		check;			/* a check: its result is held against the rows the worker held as it asked, and only whether they agree comes back */
+	bool		bag;			/* those rows are a multiset */
+	int			nrows;			/* how many, and their prints (rows_print, columns_print) */
+	RowHash		rows;
+	uint64		columns;
+	int			edge_wait;
+	int			edge_ties;
+	int			short_by;		/* how far past a full window it reads; 0 for not at all */
+	int			snap_len;
+	int			len;			/* what follows: the snapshot, the key, the statement, the parameters, the settings */
+} HelperRequest;
+
+typedef struct HelperReply
+{
+	bool		ok;
+	bool		met_lock;
+	bool		conflict;		/* a standby's replay took back what it read, or its transaction began again: there is no result at the snapshot it was handed */
+	int			sqlerrcode;
+	int			ncols;
+	int			nrows;
+	uint64		xor;
+	uint64		first;
+	uint64		last;
+	Size		bytes;
+	bool		cold;
+	bool		wide;
+	bool		has_coarse;
+	bool		depends_complete;
+	bool		depends_held;
+	bool		calls_bodies;
+	bool		same;			/* a check's answer */
+	bool		seeded;			/* its rows' seeds follow, for a classification of this print */
+	uint64		print;
+	uint32		marks;
+	int			nsort;
+	int			nsec;
+	int			ahead;			/* the rows read past the window, whose keys and sort values follow the rows' */
+	RowHash		others;
+	int			driving_scans;
+	int			edge_wait;
+	int			edge_ties;
+	int			workers;
+	int			ndepends;
+	int			nwatches;
+	int			readset_len;
+	double		elapsed_us;
+	double		charged_us;
+	double		cpu_us;
+	Size		len;
+} HelperReply;
+
+static void
+put_text(StringInfo s, const char *v)
+{
+	int32		len = v ? (int32) strlen(v) : -1;
+
+	appendBinaryStringInfo(s, (char *) &len, sizeof(len));
+	if (v)
+		appendBinaryStringInfo(s, v, len + 1);
+}
+
+static char *
+get_text(char **p)
+{
+	int32		len;
+	char	   *v = NULL;
+
+	memcpy(&len, *p, sizeof(len));
+	*p += sizeof(len);
+	if (len >= 0)
+	{
+		v = *p;
+		*p += len + 1;
+	}
+	return v;
+}
+
+static int
+helpers_allowed(void)
+{
+	return Min(kyber_rerun_helpers, KYBER_HELPERS_MAX);
+}
+
+/* Whether decoding has caught up with the batch's snapshot, which a run handed over is to read at. */
+static bool
+handover_ready(void)
+{
+#if PG_VERSION_NUM >= 160000
+	if (in_recovery)
+		return caught_up_snapshot == snapshot_number;
+#endif
+	return batch_caught_up;
+}
+
+/* Whether a run of q can be a helper's: at a snapshot decoding has caught up with, and not one whose maps are to be made beside it, at its snapshot (members_due). */
+static bool
+run_moves(LiveQuery *q)
+{
+	DeltaQuery *d = q->delta;
+
+	if (helpers_allowed() == 0 || using_core_ring || !handover_ready() || q->job != 0 || check_turn(q))
+		return false;
+	if (q->drops >= HELPER_DROPS || (q->runs_here != 0 && GetCurrentTimestamp() < q->runs_here))
+		return false;
+	return d == NULL || (d->members == NULL && !d->want_members && !corr_held(d) && !d->want_corr);
+}
+
+/* The statements whose runs were cut for a helper, by a hash of what shares a kept plan: a query on one that has not run yet, and has no kept plan to say what a run takes, goes straight to a helper. */
+#define SLOW_STATEMENTS 1024
+static HTAB *slow_statements = NULL;
+
+static void
+note_slow_statement(LiveQuery *q)
+{
+	uint64		hash = statement_hash(q);
+
+	if (slow_statements != NULL && hash_get_num_entries(slow_statements) >= SLOW_STATEMENTS)
+	{
+		hash_destroy(slow_statements);
+		slow_statements = NULL;
+	}
+	if (slow_statements == NULL)
+	{
+		HASHCTL		ctl;
+
+		ctl.keysize = sizeof(uint64);
+		ctl.entrysize = sizeof(uint64);
+		ctl.hcxt = worker_cxt;
+		slow_statements = hash_create("kyber slow statements", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	}
+	(void) hash_search(slow_statements, &hash, HASH_ENTER, NULL);
+}
+
+static bool
+slow_statement(LiveQuery *q)
+{
+	uint64		hash;
+
+	if (slow_statements == NULL)
+		return false;
+	hash = statement_hash(q);
+	return hash_search(slow_statements, &hash, HASH_FIND, NULL) != NULL;
+}
+
+/* Whether a query's turn goes to a helper: a run, and an expensive one, by its last or its statement's. */
+static bool
+offload_takes(LiveQuery *q)
+{
+	double		ms;
+
+	if (!run_moves(q) || delta_usable(q))
+		return false;
+	if (q->last_ms == 0 && q->kept == NULL)
+		adopt_kept(q);
+	ms = q->last_ms > 0 ? q->last_ms : q->kept ? q->kept->run_ms : 0;
+	if (ms == 0 && slow_statement(q))
+		return true;
+	return ms >= kyber_rerun_helper_ms;
+}
+
+static bool
+launch_helper(int i)
+{
+	KyberHelper *h = &my_db->helpers[i];
+	BackgroundWorker w;
+	int			slot = my_db - shared->dbs;
+
+	memset(&w, 0, sizeof(w));
+	snprintf(w.bgw_name, BGW_MAXLEN, "kyber helper for database %u", MyDatabaseId);
+	snprintf(w.bgw_type, BGW_MAXLEN, "kyber helper");
+	w.bgw_flags = BGWORKER_SHMEM_ACCESS | BGWORKER_BACKEND_DATABASE_CONNECTION;
+#ifdef BGWORKER_INTERRUPTIBLE
+	/* As its worker: a command that needs the database to itself ends it, even at work, since the worker can make its run. */
+	w.bgw_flags |= BGWORKER_INTERRUPTIBLE;
+#endif
+	w.bgw_start_time = BgWorkerStart_ConsistentState;
+	w.bgw_restart_time = BGW_NEVER_RESTART;
+	snprintf(w.bgw_library_name, BGW_MAXLEN, "kyber");
+	snprintf(w.bgw_function_name, BGW_MAXLEN, "kyber_helper_main");
+	w.bgw_main_arg = ObjectIdGetDatum(MyDatabaseId);
+	w.bgw_notify_pid = MyProcPid;
+	memcpy(w.bgw_extra, &slot, sizeof(int));
+	memcpy(w.bgw_extra + sizeof(int), &i, sizeof(int));
+	/* What the last worker of this database asked of one that ended with it. */
+	if (DsaPointerIsValid(h->request))
+		kyber_delivery_free_fixed(h->request);
+	h->request = InvalidDsaPointer;
+	jobs[i].nrecent = 0;
+	pg_atomic_write_u32(&h->state, HELPER_STARTING);
+	{
+		MemoryContext old = MemoryContextSwitchTo(worker_cxt);
+		bool		ok = RegisterDynamicBackgroundWorker(&w, &jobs[i].handle);
+
+		MemoryContextSwitchTo(old);
+		if (!ok)
+			pg_atomic_write_u32(&h->state, HELPER_NONE);
+		return ok;
+	}
+}
+
+/* murmurhash64, which Postgres has from 17. */
+static inline uint64
+mix64(uint64 h)
+{
+	h ^= h >> 33;
+	h *= UINT64CONST(0xff51afd7ed558ccd);
+	h ^= h >> 33;
+	h *= UINT64CONST(0xc4ceb9fe1a85ec53);
+	h ^= h >> 33;
+	return h;
+}
+
+/* One print of the rows of a result, the same for two results only where they are the same: in order, or for a statement with no ORDER BY as multisets. */
+static RowHash
+rows_print(bool bag, int n, const RowHash *rows)
+{
+	RowHash		print = {0, 0};
+	int			i;
+
+	for (i = 0; i < n; i++)
+	{
+		if (!bag)
+		{
+			print.a = hash_combine64(print.a, mix64(print.b ^ rows[i].a));
+			print.b = hash_combine64(print.b, rows[i].b);
+		}
+		else
+		{
+			print.a += rows[i].a;
+			print.b += mix64(rows[i].a ^ rows[i].b);
+		}
+	}
+	return print;
+}
+
+static uint64
+columns_print(int n, char **names, const Oid *types)
+{
+	uint64		print = n;
+	int			i;
+
+	for (i = 0; i < n; i++)
+		print = hash_combine64(hash_combine64(print, types[i]), hash_bytes_extended((unsigned char *) names[i], strlen(names[i]), 0));
+	return print;
+}
+
+static bool
+helper_recalls(const HelperJob *j, uint64 statement)
+{
+	int			i;
+
+	for (i = 0; i < Min(j->nrecent, HELPER_RECALLS); i++)
+		if (j->recent[i] == statement)
+			return true;
+	return false;
+}
+
+/* A helper with nothing to do, one that has run the query's statement before another, or -1: then `coming` says whether one is busy or starting, which the query can wait for. */
+static int
+helper_idle(LiveQuery *q, bool *coming)
+{
+	int			allowed = helpers_allowed();
+	uint64		statement = statement_hash(q);
+	int			none = -1;
+	int			idle = -1;
+	int			i;
+
+	*coming = false;
+	for (i = 0; i < allowed; i++)
+	{
+		uint32		state = pg_atomic_read_u32(&my_db->helpers[i].state);
+
+		if (state == HELPER_IDLE)
+		{
+			if (helper_recalls(&jobs[i], statement))
+				return i;
+			idle = idle < 0 ? i : idle;
+		}
+		else if (state == HELPER_NONE && jobs[i].query == 0)
+			none = none < 0 ? i : none;
+		else
+			*coming = true;
+	}
+	if (idle >= 0)
+		return idle;
+	if (none >= 0 && launch_helper(none))
+		*coming = true;
+	return -1;
+}
+
+/* Hands helper `at` a run of a query, or a check of it. */
+static bool
+hand_over(int at, LiveQuery *q, Snapshot snap, bool check)
+{
+	StringInfoData body;
+	HelperRequest req;
+	dsa_pointer p;
+	char	   *to;
+	Size		snap_len;
+	HelperJob  *j;
+	KyberHelper *h;
+	int			i;
+
+	j = &jobs[at];
+	h = &my_db->helpers[at];
+	snap_len = EstimateSnapshotSpace(snap);
+	initStringInfo(&body);
+	enlargeStringInfo(&body, snap_len);
+	SerializeSnapshot(snap, body.data);
+	body.len = snap_len;
+	{
+		int32		len = q->keylen;
+
+		appendBinaryStringInfo(&body, (char *) &len, sizeof(len));
+		appendBinaryStringInfo(&body, q->key, len);
+	}
+	put_text(&body, q->query);
+	for (i = 0; i < q->nparams; i++)
+		put_text(&body, q->params[i]);
+	for (i = 0; i < q->nsettings; i++)
+		put_text(&body, q->settings[i]);
+	memset(&req, 0, sizeof(req));
+	req.query = q->id;
+	req.source = MyProc;
+	memcpy(req.row_key, row_key, sizeof(row_key));
+	req.caches = caches_emptied;
+	req.lock_wary_until = lock_wary_until;
+	req.role = q->role;
+	req.max_rows = q->max_rows;
+	req.max_bytes = q->max_bytes;
+	req.rerun_timeout = q->rerun_timeout;
+	req.rerun_share = q->rerun_share;
+	req.nparams = q->nparams;
+	req.nsettings = q->nsettings;
+	req.wide = q->wide;
+	req.seeds = !check && kyber_delta_path && !off_the_path(q) && !q->seeds_over && !(q->kept && q->kept->resting);
+	if (check)
+	{
+		KeptResult *held = q->result;
+		RowHash    *rows = held->hashes;
+
+		if (held->index != NULL)
+		{
+			DeltaRows	v = rows_of(held);
+
+			rows = palloc(sizeof(RowHash) * Max(held->nrows, 1));
+			kyber_delta_keyed_in_order(&v, rows);
+		}
+		req.check = true;
+		req.bag = held->keys != NULL && held->bag;
+		req.nrows = held->nrows;
+		req.rows = rows_print(req.bag, held->nrows, rows);
+		req.columns = columns_print(held->ncols, held->colnames, held->coltypes);
+		if (rows != held->hashes)
+			pfree(rows);
+	}
+	req.edge_wait = q->edge_wait;
+	req.edge_ties = q->edge_ties;
+	req.short_by = q->reserve_over ? 0 : q->short_by;
+	req.snap_len = snap_len;
+	req.len = body.len;
+	p = kyber_delivery_allocate_fixed(sizeof(req) + body.len);
+	if (!DsaPointerIsValid(p))
+		return false;
+	to = kyber_delivery_address(p);
+	memcpy(to, &req, sizeof(req));
+	memcpy(to + sizeof(req), body.data, body.len);
+	pfree(body.data);
+	h->request = p;
+	h->reply = DSM_HANDLE_INVALID;
+	{
+		uint32		idle = HELPER_IDLE;
+
+		if (!pg_atomic_compare_exchange_u32(&h->state, &idle, HELPER_ASKED))
+		{
+			kyber_delivery_free_fixed(p);
+			return false;
+		}
+	}
+	SetLatch(h->latch);
+	j->query = q->id;
+	if (!helper_recalls(j, statement_hash(q)))
+		j->recent[j->nrecent++ % HELPER_RECALLS] = statement_hash(q);
+	j->seen = invalidations;
+	j->keep_from = check ? PG_UINT64_MAX : kyber_decoder_keep(dctx);
+	j->taken = false;
+	j->check = check;
+	{
+		MemoryContext old = MemoryContextSwitchTo(worker_cxt);
+
+		memcpy(&j->snap, snap, sizeof(SnapshotData));
+		j->snap.xip = palloc(sizeof(TransactionId) * Max(snap->xcnt, 1));
+		if (snap->xcnt > 0)
+			memcpy(j->snap.xip, snap->xip, sizeof(TransactionId) * snap->xcnt);
+		j->snap.subxip = palloc(sizeof(TransactionId) * Max(snap->subxcnt, 1));
+		if (snap->subxcnt > 0)
+			memcpy(j->snap.subxip, snap->subxip, sizeof(TransactionId) * snap->subxcnt);
+		MemoryContextSwitchTo(old);
+	}
+	jobs_out++;
+	return true;
+}
+
+/* Hands a query's run to a helper, or has it wait for one. False when none can be had: the worker runs it. */
+static bool
+offload(LiveQuery *q, Snapshot snap)
+{
+	bool		coming;
+	int			at = helper_idle(q, &coming);
+
+	if (at < 0)
+	{
+		if (coming)
+			q->job = -1;
+		helper_awaited |= coming;
+		return coming;
+	}
+	if (!hand_over(at, q, snap, false))
+		return false;
+	q->job = at + 1;
+	q->job_swept = false;
+	/* What reaches it from here is the run's to answer, or is matched against what it read once it is done. */
+	if (q->delta)
+	{
+		delta_forget(q);
+		q->delta->rerun = q->delta->lost = true;
+		q->delta->outcome = NULL;
+	}
+	return true;
+}
+
+/*
+ * Hands an expensive check to a helper, in its query's turn for it: the query takes changes as ever while it runs, since what is checked is the state held now, by its print. Half the helpers at most check at a time, so that runs, which clients wait for, find one. False when none can be had, or where the worker is to say itself.
+ */
+static bool
+offload_check(LiveQuery *q, Snapshot snap)
+{
+	DeltaQuery *d = q->delta;
+	bool		coming;
+	int			at;
+
+	if (helpers_allowed() == 0 || using_core_ring || !handover_ready() || d->check_here || d->check_job != 0 || q->result == NULL || q->last_ms < kyber_rerun_helper_ms)
+		return false;
+	coming = checks_out >= (helpers_allowed() + 1) / 2;
+	at = coming ? -1 : helper_idle(q, &coming);
+	if (at >= 0)
+	{
+		if (!hand_over(at, q, snap, true))
+			return false;
+		d->check_job = at + 1;
+		checks_out++;
+	}
+	else if (!coming)
+		return false;
+	d->check = false;
+	d->check_from = 0;
+	d->scrub_turn = false;
+	d->scrub_had_check = false;
+	if (at < 0)
+	{
+		check_owe(d, d->check_since);
+		d->check_waits = true;
+		helper_awaited = true;
+	}
+	return true;
+}
+
+static LiveResult *read_reply(HelperReply *r, char *p, DeltaPlan *plan, StringInfo readset, ErrorData **error);
+
+/* What a helper's check says: the same, or the worker checks again itself, whole, against the state held then, which tells a commit the state had not taken from a wrong state (delta_check_judge). */
+static void
+offload_judge(LiveQuery *q, HelperJob *j, HelperReply *r, char *p)
+{
+	DeltaQuery *d = q->delta;
+	List	   *depends = NIL;
+	ErrorData  *error;
+	StringInfoData readset;
+	LiveResult *result = NULL;
+
+	if (r != NULL)
+	{
+		initStringInfo(&readset);
+		result = read_reply(r, p, NULL, &readset, &error);
+		AcceptInvalidationMessages();
+		if (result != NULL)
+		{
+			depends = result->depends;
+			helper_checks++;
+		}
+	}
+	if (result == NULL || !r->same || run_invalidated(j->seen, depends, r->depends_complete))
+	{
+		d->check_here = true;
+		d->check = true;
+		d->check_since = 0;
+		mark_dirty(q);
+		if (XLogRecPtrIsInvalid(q->pending))
+			q->pending = decoded_lsn();
+		return;
+	}
+	delta_checks++;
+	d->checked = GetCurrentTimestamp();
+	d->check_retries = 0;
+	d->scrub_found = false;
+	if (d->in_rounds)
+	{
+		dlist_delete(&d->rounds_node);
+		dlist_push_tail(&scrub_rounds, &d->rounds_node);
+	}
+}
+
+/* Waits for the helpers handed a run in this batch to take up its snapshot, which this transaction holds until then. */
+static void
+offload_handed(void)
+{
+	int			i;
+
+	for (i = 0; i < KYBER_HELPERS_MAX; i++)
+	{
+		HelperJob  *j = &jobs[i];
+		int			spins = 0;
+		TimestampTz since = 0;
+
+		if (j->query == 0 || j->taken)
+			continue;
+		while (pg_atomic_read_u32(&my_db->helpers[i].state) == HELPER_ASKED)
+		{
+			if (spins++ < 2000)
+			{
+				SPIN_DELAY();
+				continue;
+			}
+			if (since == 0)
+				since = GetCurrentTimestamp();
+			else if (TimestampDifferenceExceeds(since, GetCurrentTimestamp(), HANDOVER_MS))
+				break;
+			(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 1, PG_WAIT_EXTENSION);
+			ResetLatch(MyLatch);
+			handed_latch = true;
+			/* A standby's conflict waits for the batch's end, which takes it (batch_end). */
+			if (!in_recovery)
+				CHECK_FOR_INTERRUPTS();
+		}
+		j->taken = true;
+	}
+}
+
+/* The query goes, or leaves the delta path, while a helper checks it. */
+static void
+offload_check_cancel(LiveQuery *q)
+{
+	int			at = q->delta->check_job;
+
+	if (at > 0)
+	{
+		pid_t		pid = my_db->helpers[at - 1].pid;
+
+		if (pid != 0 && pg_atomic_read_u32(&my_db->helpers[at - 1].state) == HELPER_RUNNING)
+			kill(pid, SIGINT);
+	}
+	q->delta->check_job = 0;
+}
+
+/* The query goes while a helper runs it: the run is stopped, and its reply is let go (offload_collect). */
+static void
+offload_cancel(LiveQuery *q)
+{
+	if (q->job > 0)
+	{
+		pid_t		pid = my_db->helpers[q->job - 1].pid;
+
+		if (pid != 0 && pg_atomic_read_u32(&my_db->helpers[q->job - 1].state) == HELPER_RUNNING)
+			kill(pid, SIGINT);
+	}
+	q->job = 0;
+}
+
+/* What a helper's reply says of a run, its rows read where they are. */
+static LiveResult *
+read_reply(HelperReply *r, char *p, DeltaPlan *plan, StringInfo readset, ErrorData **error)
+{
+	LiveResult *l;
+	int			i;
+
+	for (i = 0; i < r->nwatches; i++)
+	{
+		uint64		key;
+		bool		found;
+
+		memcpy(&key, p, sizeof(key));
+		p += sizeof(key);
+		(void) hash_search(catalog_watches, &key, HASH_ENTER, &found);
+	}
+	if (!r->ok)
+	{
+		*error = palloc0(sizeof(ErrorData));
+		(*error)->sqlerrcode = r->sqlerrcode;
+		(*error)->message = get_text(&p);
+		return NULL;
+	}
+	l = palloc0(sizeof(LiveResult));
+	l->ncols = r->ncols;
+	l->nrows = r->nrows;
+	l->xor = r->xor;
+	l->first = r->first;
+	l->last = r->last;
+	l->bytes = r->bytes;
+	l->cold = r->cold;
+	l->workers = r->workers;
+	l->depends_complete = r->depends_complete;
+	l->depends_held = r->depends_held;
+	l->calls_bodies = r->calls_bodies;
+	/* Chunks of their own, which keep_order puts in another order where they are. */
+	l->hashes = palloc(sizeof(RowHash) * Max(r->nrows, 1));
+	memcpy(l->hashes, p, sizeof(RowHash) * r->nrows);
+	p += sizeof(RowHash) * r->nrows;
+	l->digests = palloc(sizeof(uint64) * Max(r->nrows, 1));
+	memcpy(l->digests, p, sizeof(uint64) * r->nrows);
+	p += sizeof(uint64) * r->nrows;
+	l->coltypes = palloc(sizeof(Oid) * Max(r->ncols, 1));
+	memcpy(l->coltypes, p, sizeof(Oid) * r->ncols);
+	p += sizeof(Oid) * r->ncols;
+	for (i = 0; i < r->ndepends; i++)
+	{
+		Oid			rel;
+
+		memcpy(&rel, p, sizeof(Oid));
+		p += sizeof(Oid);
+		l->depends = lappend_oid(l->depends, rel);
+	}
+	appendBinaryStringInfo(readset, p, r->readset_len);
+	p += r->readset_len;
+	l->colnames = palloc(sizeof(char *) * Max(r->ncols, 1));
+	for (i = 0; i < r->ncols; i++)
+		l->colnames[i] = get_text(&p);
+	l->coarse = r->has_coarse ? get_text(&p) : NULL;
+	l->rows = palloc(sizeof(char *) * Max(r->nrows, 1));
+	for (i = 0; i < r->nrows; i++)
+		l->rows[i] = get_text(&p);
+	l->others = r->others;
+	l->driving_scans = r->driving_scans;
+	if (r->seeded && plan != NULL && kyber_delta_fingerprint(plan) == r->print && kyber_delta_nsort(plan) == r->nsort && kyber_delta_nsec(plan) == r->nsec)
+	{
+		int			c;
+
+		kyber_delta_add_marks(plan, r->marks);
+		l->ahead = r->ahead;
+		l->keys = palloc(sizeof(char *) * Max(r->nrows + r->ahead, 1));
+		l->sort = palloc(sizeof(Datum) * ((r->nrows + r->ahead) * r->nsort + 1));
+		l->sortnull = palloc(sizeof(bool) * ((r->nrows + r->ahead) * r->nsort + 1));
+		if (r->nsec > 0)
+			l->sec_keys = palloc(sizeof(char *) * (r->nrows * r->nsec + 1));
+		for (i = 0; i < r->nrows + r->ahead; i++)
+		{
+			l->keys[i] = get_text(&p);
+			for (c = 0; c < r->nsort; c++)
+			{
+				int			at = i * r->nsort + c;
+				int32		len;
+				int16		typlen;
+				bool		byval;
+
+				kyber_delta_sort_layout(plan, c, &typlen, &byval);
+				memcpy(&len, p, sizeof(len));
+				p += sizeof(len);
+				l->sortnull[at] = len < 0;
+				l->sort[at] = (Datum) 0;
+				if (len < 0)
+					continue;
+				if (byval)
+					memcpy(&l->sort[at], p, sizeof(Datum));
+				else
+				{
+					char	   *v = palloc(len);
+
+					memcpy(v, p, len);
+					l->sort[at] = PointerGetDatum(v);
+				}
+				p += len;
+			}
+			for (c = 0; c < r->nsec && i < r->nrows; c++)
+				l->sec_keys[i * r->nsec + c] = get_text(&p);
+		}
+		if (kyber_delta_probeable(plan))
+			l->delta_gen = kyber_delta_gen(plan);
+		else
+			l->keys = NULL;
+	}
+	return l;
+}
+
+/* Whether the worker holds a classification of the query's kept plan as it is now, or knows that it has none. */
+static bool
+classified_here(LiveQuery *q)
+{
+	KeptPlan   *k = q->kept;
+
+	if (k == NULL || k->plan == NULL)
+		return false;
+	return k->delta != NULL ? kyber_delta_current(k->delta, k->plan) : refusal_holds(k, k->plan);
+}
+
+/* Parses, plans and classifies a query as its run would have (run_attempt), with no run: a helper's was the run. An error leaves the query without a plan here, and its rows without seeds. */
+static void
+plan_here(LiveQuery *q, MemoryContext batch)
+{
+	MemoryContext old = CurrentMemoryContext;
+	ResourceOwner owner = CurrentResourceOwner;
+	bool		was_read_only = XactReadOnly;
+	int			level = 0;
+
+	XactReadOnly = true;
+	/* As run_attempt: a standby has no subtransaction to take it. */
+	if (in_recovery)
+		level = NewGUCNestLevel();
+	else
+	{
+		BeginInternalSubTransaction(NULL);
+		MemoryContextSwitchTo(old);
+	}
+	PG_TRY();
+	{
+		Oid			save_user;
+		int			save_sec;
+		KeptPlan   *k;
+		uint64		seen;
+
+		enter_role(q, &save_user, &save_sec);
+		apply_settings(q);
+		arm_rerun_limits(q);
+		AcceptInvalidationMessages();
+		seen = invalidations;
+		if (q->kept == NULL)
+			adopt_kept(q);
+		if (q->kept == NULL)
+		{
+			VarParams	vp = {NULL, 0};
+			SPIPrepareOptions opts;
+			SPIPlanPtr	plan;
+
+			memset(&opts, 0, sizeof(opts));
+			opts.parserSetup = varparams_setup;
+			opts.parserSetupArg = &vp;
+			opts.parseMode = RAW_PARSE_DEFAULT;
+			vp.types = MemoryContextAllocZero(batch, sizeof(Oid));
+			plan = SPI_prepare_extended(q->query, &opts);
+			if (plan == NULL || vp.n != q->nparams)
+				elog(ERROR, "kyber: could not prepare the query: %s", SPI_result_code_string(SPI_result));
+			refuse_but_one_select(plan);
+			keep_types(q, vp.n, vp.types, plan);
+			keep_relations(q->kept, plan);
+			q->kept->verified = invalidations;
+			q->kept->plan_mode = plan_cache_mode;
+			note_calls(q->kept, plan);
+			SPI_freeplan(plan);
+		}
+		k = q->kept;
+		if (!kept_verified(k))
+			verify_kept_types(q, batch, seen);
+		prepare_kept_plan(q);
+		if (kyber_delta_path && !off_the_path(q) && !k->resting)
+		{
+			CachedPlan *c = SPI_plan_get_cached_plan(k->plan);
+
+			if ((k->delta == NULL || !kyber_delta_tie(k->delta, k->plan)) && !refusal_holds(k, k->plan))
+			{
+				DeltaPlan  *fresh = classify_plan(k->plan, worker_cxt);
+
+				if (fresh == NULL)
+					note_refused(k, k->plan, seen);
+				if (fresh && k->delta && kyber_delta_same(k->delta, fresh))
+					kyber_delta_succeed(fresh, k->delta);
+				else if (k->delta)
+					delta_revalidations++;
+				if (k->delta)
+					free_delta_plan(k->delta);
+				k->delta = fresh;
+				if (fresh)
+				{
+					count_delta_plan(fresh);
+					k->refused = 0;
+				}
+			}
+			if (c != NULL)
+				ReleaseCachedPlan(c, CurrentResourceOwner);
+		}
+		disarm_rerun_limits();
+		leave_role();
+		SetUserIdAndSecContext(save_user, save_sec);
+		if (in_recovery)
+			AtEOXact_GUC(false, level);
+		else
+		{
+			RollbackAndReleaseCurrentSubTransaction();
+			CurrentResourceOwner = owner;
+		}
+		MemoryContextSwitchTo(old);
+		reset_session_state(q);
+	}
+	PG_CATCH();
+	{
+		hold_cancel();
+		MemoryContextSwitchTo(old);
+		FlushErrorState();
+		disarm_rerun_limits();
+		leave_role();
+		if (in_recovery)
+		{
+			AbortCurrentTransaction();
+			batch_begin(batch);
+		}
+		else
+		{
+			RollbackAndReleaseCurrentSubTransaction();
+			CurrentResourceOwner = owner;
+		}
+		MemoryContextSwitchTo(old);
+		reset_session_state(q);
+	}
+	PG_END_TRY();
+	XactReadOnly = was_read_only;
+}
+
+/* Takes in what the helpers have done: each result is registered and delivered as its query's turn. */
+static bool
+offload_collect(void)
+{
+	MemoryContext outer = CurrentMemoryContext;
+	MemoryContext batch = NULL;
+	bool		wrote = false;
+	bool		any = false;
+	bool		freed = false;
+	int			i;
+
+	for (i = 0; i < KYBER_HELPERS_MAX; i++)
+	{
+		HelperJob  *j = &jobs[i];
+		KyberHelper *h = &my_db->helpers[i];
+		uint32		state = pg_atomic_read_u32(&h->state);
+		pid_t		pid;
+
+		if (state == HELPER_STARTING && j->handle != NULL && GetBackgroundWorkerPid(j->handle, &pid) == BGWH_STOPPED)
+		{
+			pg_atomic_write_u32(&h->state, HELPER_NONE);
+			state = HELPER_NONE;
+		}
+		if (j->handle != NULL && state != HELPER_STARTING)
+		{
+			/* It came up, or never will: whoever waits asks again. */
+			pfree(j->handle);
+			j->handle = NULL;
+			freed = true;
+		}
+		if (j->query != 0 && (state == HELPER_DONE || state == HELPER_NONE))
+			any = true;
+	}
+	/* One no job of this worker's holds, a helper of the last worker's that has ended among them, is free for whoever waits; with none allowed any more, the worker runs what waited. */
+	if (helper_awaited)
+	{
+		freed |= helpers_allowed() == 0;
+		for (i = 0; i < helpers_allowed() && !freed; i++)
+			if (jobs[i].query == 0)
+			{
+				uint32		state = pg_atomic_read_u32(&my_db->helpers[i].state);
+
+				freed = state == HELPER_IDLE || state == HELPER_NONE;
+			}
+	}
+	if (any)
+	{
+		MemoryContext run;
+
+		batch = AllocSetContextCreate(worker_cxt, "kyber batch", ALLOCSET_DEFAULT_SIZES);
+		batch_begin(batch);
+		batch_number++;
+		run = AllocSetContextCreate(batch, "kyber run", ALLOCSET_DEFAULT_SIZES);
+		full_channel = 0;
+		owe_room(batch);
+		for (i = 0; i < KYBER_HELPERS_MAX; i++)
+		{
+			HelperJob  *j = &jobs[i];
+			KyberHelper *h = &my_db->helpers[i];
+			uint32		state = pg_atomic_read_u32(&h->state);
+			LiveQuery  *q;
+			dsm_segment *seg;
+			char	   *p;
+
+			if (j->query == 0 || (state != HELPER_DONE && state != HELPER_NONE))
+				continue;
+			pg_read_barrier();
+			q = get_query(j->query);
+			MemoryContextReset(run);
+			MemoryContextSwitchTo(run);
+			/* A helper that ended, or found no memory for its reply, has none. */
+			seg = state == HELPER_DONE && h->reply != DSM_HANDLE_INVALID ? dsm_attach(h->reply) : NULL;
+			p = seg != NULL ? dsm_segment_address(seg) : NULL;
+			/* On a standby an error ends the batch's transaction, and begins another. */
+			if (seg != NULL)
+				dsm_pin_mapping(seg);
+			/* The run ended its process (rerun_overran): the next refuses it, as a worker does the query that ended the last. */
+			if (state == HELPER_NONE && h->overran != 0)
+			{
+				refused_key = h->overran;
+				h->overran = 0;
+			}
+			if (j->check)
+			{
+				if (q != NULL && !q->dead && q->delta != NULL && q->delta->check_job == i + 1)
+				{
+					HelperReply r;
+
+					q->delta->check_job = 0;
+					if (p != NULL)
+						memcpy(&r, p, sizeof(r));
+					offload_judge(q, j, p ? &r : NULL, p ? p + MAXALIGN(sizeof(r)) : NULL);
+				}
+				checks_out--;
+				q = NULL;
+			}
+			if (q != NULL)
+				q->job = 0;
+			if (q != NULL && p == NULL)
+				q->runs_here = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), RUNS_HERE_MS);
+			else if (q != NULL && !q->dead)
+			{
+				HelperReply r;
+				StringInfoData readset;
+				ErrorData  *error = NULL;
+				LiveResult *result;
+
+				memcpy(&r, p, sizeof(r));
+				if (r.conflict)
+				{
+					/* Nothing is wrong with the query: still dirty, it is handed over again. */
+					conflicts++;
+					helper_drops++;
+					q->drops++;
+					q->job_swept = false;
+					goto collected;
+				}
+				initStringInfo(&readset);
+				/* The plan and its classification are this process's own: the first run of a statement makes them here, with no run. */
+				if (r.ok && (q->kept == NULL || q->kept->plan == NULL || !kept_verified(q->kept) || ((r.seeded || (q->kept->delta == NULL && kyber_delta_path && !off_the_path(q) && !q->seeds_over && !q->kept->resting)) && !classified_here(q))))
+					plan_here(q, run);
+				result = read_reply(&r, p + MAXALIGN(sizeof(r)), q->kept ? q->kept->delta : NULL, &readset, &error);
+				q->edge_wait = r.edge_wait;
+				q->edge_ties = r.edge_ties;
+				AcceptInvalidationMessages();
+				/* What it read may have moved under it, which only a run made after that tells. Tables altered more often than it takes to run would have every result of a helper's go unused: the worker's own run, whose locks hold the next change back until it is registered, ends that. */
+				if (result != NULL && run_invalidated(j->seen, result->depends, result->depends_complete))
+				{
+					helper_drops++;
+					q->drops++;
+				}
+				/* The room its first result had as it was handed over may be another's since: it waits for its turn at it, and runs again. One no room would hold is refused below. */
+				else if (result != NULL && has_fresh(q) && result->bytes < kyber_delivery_limit() && (q->need = result->bytes, !can_run(q)))
+				{
+					q->held = true;
+					helper_drops++;
+				}
+				else if (q->recheck && !recheck_subscribers(q))
+				{
+					q->recheck = false;
+					q->dead = true;
+					wrote = true;
+				}
+				else
+				{
+					RunTurn		turn;
+
+					q->recheck = false;
+					q->wide = r.wide;
+					turn = take_turn(q);
+					helper_met_lock = r.met_lock;
+					finish_run(q, turn, result, error, &readset, GetCurrentTimestamp() - (TimestampTz) r.elapsed_us, r.elapsed_us, r.charged_us, r.cpu_us, &j->snap, &wrote);
+					helper_met_lock = false;
+					helper_runs++;
+					if (r.ok && r.elapsed_us < kyber_rerun_helper_ms * 1000.0 && slow_statements != NULL)
+					{
+						uint64		hash = statement_hash(q);
+
+						(void) hash_search(slow_statements, &hash, HASH_REMOVE, NULL);
+					}
+					/* The maps a run's query may hold are made at its snapshot, which has gone: a change that needs one has its next run made here. */
+					if (q->delta && q->delta->seed_due)
+					{
+						q->delta->seed_due = false;
+						q->delta->eager_plan = q->kept->delta;
+						q->delta->eager_gen = kyber_delta_gen(q->kept->delta);
+					}
+					if (q->job_swept && !q->dead)
+						mark_dirty(q);
+				}
+				q->job_swept = false;
+			}
+	collected:
+			if (DsaPointerIsValid(h->request))
+				kyber_delivery_free_fixed(h->request);
+			if (seg != NULL)
+				dsm_detach(seg);
+			h->request = InvalidDsaPointer;
+			pfree(j->snap.xip);
+			pfree(j->snap.subxip);
+			j->query = 0;
+			jobs_out--;
+			freed = true;
+			{
+				uint64		from = PG_UINT64_MAX;
+				int			o;
+
+				for (o = 0; o < KYBER_HELPERS_MAX; o++)
+					if (jobs[o].query != 0)
+						from = Min(from, jobs[o].keep_from);
+				kyber_decoder_let_go(dctx, from, from == PG_UINT64_MAX);
+			}
+			if (state == HELPER_DONE)
+			{
+				uint32		done = HELPER_DONE;
+
+				/* It lets go of its reply. */
+				if (pg_atomic_compare_exchange_u32(&h->state, &done, HELPER_IDLE) && h->latch != NULL)
+					SetLatch(h->latch);
+			}
+			if (q != NULL && q->dead)
+				drop_query(q);
+		}
+		room_owed = NIL;
+		wake_clients();
+		batch_end(batch);
+		pgstat_report_activity(STATE_IDLE, NULL);
+		MemoryContextSwitchTo(outer);
+		MemoryContextDelete(batch);
+		if (wrote)
+			wake_clients();
+	}
+	if (freed)
+	{
+		dlist_iter	iter;
+
+		helper_awaited = false;
+		dlist_foreach(iter, &dirty_queue)
+		{
+			LiveQuery  *q = dlist_container(LiveQuery, dirty_node, iter.cur);
+
+			if (q->job < 0)
+				q->job = 0;
+		}
+		dlist_foreach(iter, &owed_checks)
+			dlist_container(DeltaQuery, owed_node, iter.cur)->check_waits = false;
+	}
+	return any || freed;
+}
+
+static void
+helper_exit(int code, Datum arg)
+{
+	KyberHelper *h = (KyberHelper *) DatumGetPointer(arg);
+	Latch	   *boss = my_db->latch;
+
+	h->pid = 0;
+	h->overran = overran_key;
+	if (overran_key != 0)
+		ereport(LOG,
+				(errmsg("kyber's helper ended because a live query took no notice of kyber.rerun_timeout or took a replication slot"),
+				 errdetail("The query's live queries end, and one that asks again is refused.")));
+	pg_write_barrier();
+	pg_atomic_write_u32(&h->state, HELPER_NONE);
+	if (boss)
+		SetLatch(boss);
+}
+
+/* The segment a helper's last reply is in, until the worker has read it. */
+static dsm_segment *reply_seg = NULL;
+
+static void
+reply_let_go(void)
+{
+	if (reply_seg != NULL)
+		dsm_detach(reply_seg);
+	reply_seg = NULL;
+}
+
+/* A reply goes in a segment of its own: a result may be larger than what the delivery area has free, whose room is its clients'. With no shared memory to be had for it, there is no reply, and the worker makes the run itself. */
+static void
+reply_send(KyberHelper *h, HelperReply *r, const char *body, int len)
+{
+	MemoryContext old = CurrentMemoryContext;
+
+	h->reply = DSM_HANDLE_INVALID;
+	PG_TRY();
+	{
+		char	   *to;
+
+		reply_seg = dsm_create(MAXALIGN(sizeof(HelperReply)) + len, DSM_CREATE_NULL_IF_MAXSEGMENTS);
+		if (reply_seg != NULL)
+		{
+			dsm_pin_mapping(reply_seg);
+			to = dsm_segment_address(reply_seg);
+			memcpy(to, r, sizeof(HelperReply));
+			if (len > 0)
+				memcpy(to + MAXALIGN(sizeof(HelperReply)), body, len);
+			h->reply = dsm_segment_handle(reply_seg);
+		}
+	}
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(old);
+		EmitErrorReport();
+		FlushErrorState();
+	}
+	PG_END_TRY();
+}
+
+/* The worker reads the reply as its next turn. */
+static void
+helper_reply(KyberHelper *h, HelperReply *r, const char *body, int len)
+{
+	Latch	   *boss;
+
+	reply_send(h, r, body, len);
+	pg_write_barrier();
+	pg_atomic_write_u32(&h->state, HELPER_DONE);
+	boss = my_db->latch;
+	if (boss)
+		SetLatch(boss);
+}
+
+/* One run, as the worker's own (run_alone): the same statement, role, settings and limits, at the worker's snapshot, in a transaction that rolls nothing it wrote forward, since it is read-only. */
+static void
+helper_run(KyberHelper *h)
+{
+	MemoryContext cxt = AllocSetContextCreate(worker_cxt, "kyber batch", ALLOCSET_DEFAULT_SIZES);
+	MemoryContext old = MemoryContextSwitchTo(cxt);
+	HelperRequest req;
+	char	   *from = kyber_delivery_address(h->request);
+	char	   *body;
+	char	   *p;
+	LiveQuery  *q = palloc0(sizeof(LiveQuery));
+	Snapshot	snap;
+	StringInfoData readset;
+	StringInfoData out;
+	StringInfoData rows;
+	ErrorData  *error = NULL;
+	LiveResult *result;
+	HelperReply r;
+	TimestampTz started;
+	instr_time	run_time;
+	instr_time	run_ended;
+	double		cpu_started;
+	double		delay_started;
+	HASH_SEQ_STATUS seq;
+	uint64	   *w;
+	int			i;
+	Latch	   *boss = my_db->latch;
+	static uint64 caches_seen = 0;
+	uint64		began;
+	volatile bool taken = false;
+
+	memset(&r, 0, sizeof(r));
+	memcpy(&req, from, sizeof(req));
+	body = palloc(req.len);
+	memcpy(body, from + sizeof(req), req.len);
+	p = body + req.snap_len;
+	row_key[0] = req.row_key[0];
+	row_key[1] = req.row_key[1];
+	lock_wary_until = req.lock_wary_until;
+
+	/* A change to the catalogs since the last run here: every plan is made anew, as the worker's are, those PL/pgSQL keeps for a function's expressions among them. */
+	AcceptInvalidationMessages();
+	messages_seen = SharedInvalidMessageCounter;
+	if (SharedInvalidMessageCounter != settings_counter)
+	{
+		settings_counter = SharedInvalidMessageCounter;
+		if (read_role_settings())
+			catalog_changed = true;
+	}
+	if (catalog_changed || roles_changed || nfunction_changes > 0 || languages_changed || req.caches != caches_seen)
+	{
+		if (catalog_changed || roles_changed || nfunction_changes > 0 || languages_changed)
+			forget_kept_plans(false);
+		empty_caches();
+		caches_seen = req.caches;
+		catalog_changed = roles_changed = languages_changed = false;
+		nfunction_changes = 0;
+	}
+	MemoryContextSwitchTo(cxt);
+
+	SetCurrentStatementStartTimestamp();
+	StartTransactionCommand();
+	MemoryContextSwitchTo(cxt);
+	PG_TRY();
+	{
+		snap = RestoreSnapshot(body);
+		RestoreTransactionSnapshot(snap, req.source);
+		taken = true;
+	}
+	PG_CATCH();
+	{
+		/* The worker's transaction ended first (HANDOVER_MS), and rows the snapshot shows may be gone. */
+		MemoryContextSwitchTo(cxt);
+		FlushErrorState();
+		AbortCurrentTransaction();
+	}
+	PG_END_TRY();
+	if (!taken)
+	{
+		r.conflict = true;
+		helper_reply(h, &r, NULL, 0);
+		MemoryContextSwitchTo(old);
+		MemoryContextDelete(cxt);
+		return;
+	}
+	SPI_connect();
+	batch_snapshot = GetTransactionSnapshot();
+	PushActiveSnapshot(batch_snapshot);
+	/* The worker's transaction may end: this one holds the snapshot's xmin now. */
+	pg_memory_barrier();
+	pg_atomic_write_u32(&h->state, HELPER_RUNNING);
+	if (boss)
+		SetLatch(boss);
+	MemoryContextSwitchTo(cxt);
+
+	q->id = req.query;
+	q->cxt = cxt;
+	q->role = req.role;
+	{
+		int32		len;
+
+		memcpy(&len, p, sizeof(len));
+		p += sizeof(len);
+		q->key = p;
+		q->keylen = len;
+		p += len;
+	}
+	q->query = get_text(&p);
+	q->nparams = req.nparams;
+	q->params = palloc(sizeof(char *) * Max(req.nparams, 1));
+	for (i = 0; i < req.nparams; i++)
+		q->params[i] = get_text(&p);
+	q->nsettings = req.nsettings;
+	q->settings = palloc(sizeof(char *) * Max(req.nsettings, 1));
+	for (i = 0; i < req.nsettings; i++)
+		q->settings[i] = get_text(&p);
+	q->max_rows = req.max_rows;
+	q->max_bytes = req.max_bytes;
+	q->rerun_timeout = req.rerun_timeout;
+	q->rerun_share = req.rerun_share;
+	q->wide = req.wide;
+	q->seeds_over = !req.seeds;
+	q->edge_wait = req.edge_wait;
+	q->edge_ties = req.edge_ties;
+	q->short_by = req.short_by;
+	in_delta_check = req.check;
+
+	initStringInfo(&readset);
+	started = GetCurrentTimestamp();
+	cpu_started = worker_cpu_us();
+	delay_started = run_delay_us();
+	pgstat_report_activity(STATE_RUNNING, q->query);
+	INSTR_TIME_SET_CURRENT(run_time);
+	began = snapshot_number;
+	result = run_one(q, cxt, &readset, &error);
+	in_delta_check = false;
+	INSTR_TIME_SET_CURRENT(run_ended);
+	INSTR_TIME_SUBTRACT(run_ended, run_time);
+	MemoryContextSwitchTo(cxt);
+	/* On a standby an error ends the transaction, and the next has a snapshot of its own (batch_begin): a result at it is not the one asked for. */
+	r.conflict = result == NULL ? error != NULL && is_recovery_conflict(error) : snapshot_number != began;
+	if (r.conflict)
+		result = NULL;
+	if (req.check && result != NULL)
+	{
+		RowHash		print = rows_print(req.bag, result->nrows, result->hashes);
+
+		r.same = result->nrows == req.nrows && memcmp(&print, &req.rows, sizeof(print)) == 0 && columns_print(result->ncols, result->colnames, result->coltypes) == req.columns;
+		result->nrows = result->ncols = 0;
+		result->coarse = NULL;
+		result->keys = NULL;
+		resetStringInfo(&readset);
+	}
+	/* The plan stays, for the statement's next run here. */
+	if (q->kept && q->kept->refs > 1)
+		q->kept->refs--;
+
+	r.elapsed_us = INSTR_TIME_GET_MICROSEC(run_ended);
+	r.charged_us = undelayed_us(r.elapsed_us, delay_started);
+	r.wide = q->wide;
+	initStringInfo(&out);
+	/* What every run here has watched, for the worker to: a function compiled here names what its body holds once alone. */
+	hash_seq_init(&seq, catalog_watches);
+	while ((w = hash_seq_search(&seq)) != NULL)
+	{
+		appendBinaryStringInfo(&out, (char *) w, sizeof(uint64));
+		r.nwatches++;
+	}
+	initStringInfo(&rows);
+	if (result == NULL)
+	{
+		r.sqlerrcode = error ? error->sqlerrcode : ERRCODE_INTERNAL_ERROR;
+		r.met_lock = met_lock_timeout(error, started);
+		put_text(&out, error && error->message ? error->message : "the query failed");
+	}
+	else
+	{
+		ListCell   *lc;
+
+		r.ok = true;
+		r.ncols = result->ncols;
+		r.nrows = result->nrows;
+		r.xor = result->xor;
+		r.first = result->first;
+		r.last = result->last;
+		r.bytes = result->bytes;
+		r.cold = result->cold;
+		r.workers = result->workers;
+		r.depends_complete = result->depends_complete;
+		r.depends_held = result->depends_held;
+		r.calls_bodies = result->calls_bodies;
+		r.ndepends = list_length(result->depends);
+		r.readset_len = readset.len;
+		r.has_coarse = result->coarse != NULL;
+		appendBinaryStringInfo(&out, (char *) result->hashes, sizeof(RowHash) * result->nrows);
+		appendBinaryStringInfo(&out, (char *) result->digests, sizeof(uint64) * result->nrows);
+		appendBinaryStringInfo(&out, (char *) result->coltypes, sizeof(Oid) * result->ncols);
+		foreach(lc, result->depends)
+			appendBinaryStringInfo(&out, (char *) &lfirst_oid(lc), sizeof(Oid));
+		appendBinaryStringInfo(&out, readset.data, readset.len);
+		for (i = 0; i < result->ncols; i++)
+			put_text(&out, result->colnames[i]);
+		if (result->coarse)
+			put_text(&out, result->coarse);
+		for (i = 0; i < result->nrows; i++)
+			put_text(&out, result->rows[i]);
+		r.others = result->others;
+		r.driving_scans = result->driving_scans;
+		if (result->keys != NULL && q->kept != NULL && q->kept->delta != NULL)
+		{
+			DeltaPlan  *d = q->kept->delta;
+			int			c;
+
+			r.seeded = true;
+			r.print = kyber_delta_fingerprint(d);
+			r.marks = kyber_delta_marks(d);
+			r.nsort = kyber_delta_nsort(d);
+			r.nsec = kyber_delta_nsec(d);
+			r.ahead = result->ahead;
+			for (i = 0; i < result->nrows + result->ahead; i++)
+			{
+				put_text(&out, result->keys[i]);
+				for (c = 0; c < r.nsort; c++)
+				{
+					int			at = i * r.nsort + c;
+					int32		len = -1;
+					int16		typlen;
+					bool		byval;
+
+					kyber_delta_sort_layout(d, c, &typlen, &byval);
+					if (!result->sortnull[at])
+						len = byval ? (int32) sizeof(Datum) : (int32) datumGetSize(result->sort[at], byval, typlen);
+					appendBinaryStringInfo(&out, (char *) &len, sizeof(len));
+					if (len >= 0)
+						appendBinaryStringInfo(&out, byval ? (char *) &result->sort[at] : (char *) DatumGetPointer(result->sort[at]), len);
+				}
+				for (c = 0; c < r.nsec && i < result->nrows; c++)
+					put_text(&out, result->sec_keys ? result->sec_keys[i * r.nsec + c] : NULL);
+			}
+		}
+	}
+	r.edge_wait = q->edge_wait;
+	r.edge_ties = q->edge_ties;
+	r.cpu_us = worker_cpu_us() - cpu_started;
+	r.len = out.len;
+	batch_end(cxt);
+	helper_reply(h, &r, out.data, out.len);
+	pgstat_report_activity(STATE_IDLE, NULL);
+	pgstat_report_stat(false);
+	MemoryContextSwitchTo(old);
+	MemoryContextDelete(cxt);
 }
 
 #ifdef KYBER_PROBATION
@@ -17996,7 +19603,7 @@ family_ready(LiveQuery *m, KeptPlan *k, Snapshot snap)
 static bool
 check_turn(LiveQuery *q)
 {
-	return q->delta && q->delta->check && !q->delta->rerun && q->delta->changes == NIL && q->txids == NIL && !has_fresh(q);
+	return q->delta && !q->job && q->delta->check && !q->delta->rerun && q->delta->changes == NIL && q->txids == NIL && !has_fresh(q);
 }
 
 /* The checks to run with `q`'s as a family, q first, as family_of makes runs': every query of its kept plan whose turn is a check in this batch. */
@@ -18463,6 +20070,40 @@ again:
 			stopped = true;
 			break;
 		}
+#if PG_VERSION_NUM >= 160000
+		/* A standby's snapshot shows what replay applied, decoded or not, and a run handed over reads at one decoding has reached. Taking another leaves what the batch's probes worked out to runs, so it waits for a batch with none, a few times. */
+		if (in_recovery && !handover_ready() && helpers_allowed() > 0 && (check_turn(q) || !delta_usable(q)) && Max(q->last_ms, q->kept ? q->kept->run_ms : 0) >= kyber_rerun_helper_ms)
+		{
+			if (will_probe && ++handover_waits <= HANDOVER_WAITS)
+				continue;
+			handover_waits = 0;
+			(void) standby_caught_up(batch, &snap);
+		}
+#endif
+		/* An expensive run goes to a helper, and its query's turn comes when that is done: no other query waits for it. */
+		if (q->job == 0 && offload_takes(q))
+		{
+			bool		ok;
+
+			if (q->recheck)
+			{
+				q->recheck = false;
+				if (!recheck_subscribers(q))
+				{
+					wrote = true;
+					q->dead = true;
+					ran = true;
+					continue;
+				}
+			}
+			ok = offload(q, snap);
+			if (ok)
+			{
+				handed |= q->job > 0;
+				ran |= q->job > 0;
+				continue;
+			}
+		}
 		if (!closing)
 		{
 			/*
@@ -18619,6 +20260,13 @@ again:
 			}
 		}
 		/* A check's turn with no change to apply first: the result held is all that was ever decoded. The checks of the queries of its plan due in this batch run with it, as a family, where they can. */
+		if (check_turn(q) && offload_check(q, snap))
+		{
+			clear_dirty(q);
+			q->pending = InvalidXLogRecPtr;
+			handed |= q->delta->check_job > 0;
+			continue;
+		}
 		if (check_turn(q))
 		{
 			int			done = 0;
@@ -18687,6 +20335,10 @@ again:
 
 			SetCurrentStatementStartTimestamp();
 			pgstat_report_activity(STATE_RUNNING, q->query);
+			run_cap_ms = kyber_rerun_helper_ms;
+			for (i = 0; i < n && run_cap_ms > 0; i++)
+				if (!run_moves(members[i].q))
+					run_cap_ms = 0;
 			done = run_family(members, n, run, started, &end, &error, &stopped_started);
 			snap = batch_snapshot;
 			/* The time the machine kept the worker from the CPU, each run's part of it by what it took. */
@@ -18721,7 +20373,13 @@ again:
 				family_queries += done;
 				runs += done - 1;
 			}
-			if (done < n && end == FAMILY_ENDED)
+			if (done < n && end == FAMILY_ENDED && run_was_cut(error))
+			{
+				/* Still dirty: a helper takes it in its turn. */
+				members[done].q->last_ms = kyber_rerun_helper_ms;
+				ran = true;
+			}
+			else if (done < n && end == FAMILY_ENDED)
 			{
 				LiveQuery  *m = members[done].q;
 
@@ -18735,6 +20393,7 @@ again:
 				run_alone(members[done].q, run, &snap, &wrote);
 				runs++;
 			}
+			run_cap_ms = 0;
 			/* A family that stopped short: those after it stay dirty, in their places, each coming up in its turn. */
 			if (q->last_batch == batch_number)
 				continue;
@@ -18748,6 +20407,9 @@ again:
 		goto again;
 	/* What the runs delivered goes out before the maps that follow them are made, which take their own time. */
 	wake_clients();
+	if (handed)
+		offload_handed();
+	handed = false;
 	/*
 	 * The queries whose runs in this batch are to be followed by the making of their members: at the batch's snapshot still, which is their runs'. One the run left owing another run is seeded after that one. On a standby a batch can have taken another snapshot since a run (run_batch's turns), and then that run's query is seeded after a later one; so can a turn a run left something in that only a rollback undoes.
 	 */
@@ -19053,11 +20715,48 @@ ring_ddl_reach(void)
 }
 
 static void
+forget_kept_plans(bool targeted)
+{
+	HASH_SEQ_STATUS seq;
+	PlanBucket *b;
+
+	hash_seq_init(&seq, kept_plans);
+	while ((b = hash_seq_search(&seq)) != NULL)
+	{
+		ListCell   *lc;
+
+		foreach(lc, b->plans)
+		{
+			KeptPlan   *k = lfirst(lc);
+
+			if (targeted && !k->reached)
+				continue;
+			if (k->calls)
+				pfree(k->calls);
+			k->calls = NULL;
+			k->ncalls = 0;
+			k->calls_known = false;
+			if (k->plan)
+				free_kept_plan(k->plan);
+			k->plan = NULL;
+			if (k->wide)
+				free_kept_plan(k->wide);
+			k->wide = NULL;
+			k->verified = 0;
+			/* A classification is of the plan it was made from: the next run classifies the next plan. */
+			if (k->delta)
+				free_delta_plan(k->delta);
+			k->delta = NULL;
+			k->refused = 0;
+		}
+	}
+}
+
+static void
 sweep_catalog_changes(XLogRecPtr decoded)
 {
 	HASH_SEQ_STATUS seq;
 	QueryEntry *qe;
-	PlanBucket *b;
 	bool		targeted;
 
 	collect_progress();
@@ -19093,36 +20792,7 @@ sweep_catalog_changes(XLogRecPtr decoded)
 	targeted = !catalog_changed && !roles_changed && functions_reach();
 	nfunction_changes = 0;
 	languages_changed = false;
-	hash_seq_init(&seq, kept_plans);
-	while ((b = hash_seq_search(&seq)) != NULL)
-	{
-		ListCell   *lc;
-
-		foreach(lc, b->plans)
-		{
-			KeptPlan   *k = lfirst(lc);
-
-			if (targeted && !k->reached)
-				continue;
-			if (k->calls)
-				pfree(k->calls);
-			k->calls = NULL;
-			k->ncalls = 0;
-			k->calls_known = false;
-			if (k->plan)
-				free_kept_plan(k->plan);
-			k->plan = NULL;
-			if (k->wide)
-				free_kept_plan(k->wide);
-			k->wide = NULL;
-			k->verified = 0;
-			/* A classification is of the plan it was made from: the next run classifies the next plan. */
-			if (k->delta)
-				free_delta_plan(k->delta);
-			k->delta = NULL;
-			k->refused = 0;
-		}
-	}
+	forget_kept_plans(targeted);
 	hash_seq_init(&seq, queries);
 	while ((qe = hash_seq_search(&seq)) != NULL)
 	{
@@ -19134,6 +20804,7 @@ sweep_catalog_changes(XLogRecPtr decoded)
 		kyber_decoder_forget_text(dctx, q->id);
 		/* A role's memberships, or a grant on kyber.subscribe (a function's, so a catalog change): either can take a subscriber's right away. */
 		q->recheck = true;
+		q->job_swept = q->job != 0;
 		/* A change a run alone can answer, and the changes held for it are a run's to answer too: dirty already, a query can hold some. */
 		if (q->delta)
 		{
@@ -19407,6 +21078,9 @@ publish_progress(XLogRecPtr decoded)
 	my_db->nsubs = (int32) hash_get_num_entries(subs);
 	my_db->reruns = reruns;
 	my_db->parallel_runs = parallel_runs;
+	my_db->helper_runs = helper_runs;
+	my_db->helper_drops = helper_drops;
+	my_db->helper_checks = helper_checks;
 	my_db->conflicts = conflicts;
 	my_db->replay_waits = replay_waits;
 	my_db->replay_misses = replay_misses;
@@ -19704,6 +21378,14 @@ worker_exit(int code, Datum arg)
 #endif
 	/* A body's text it was in the midst of queuing, which nothing else knows of. */
 	kyber_texts_let_go_all();
+	if (db->owner == MyProcPid)
+	{
+		int			i;
+
+		for (i = 0; i < KYBER_HELPERS_MAX; i++)
+			if (db->helpers[i].pid != 0)
+				kill(db->helpers[i].pid, SIGTERM);
+	}
 	/* What it queued goes while its pid still says it is running: a client could otherwise start the next worker first, whose first results this would wipe. */
 	SpinLockAcquire(&shared->mutex);
 	mine = db->pid == MyProcPid;
@@ -19753,7 +21435,7 @@ worker_exit(int code, Datum arg)
 		foreach(lc, held_requests)
 			free_request(db, lfirst(lc));
 	}
-	if (overran_key != 0)
+	if (overran_key != 0 && my_helper == NULL)
 		ereport(LOG,
 				(errmsg("kyber's worker ended because a live query took no notice of kyber.rerun_timeout or took its replication slot"),
 				 errdetail("Its next worker refuses that query.")));
@@ -19951,6 +21633,120 @@ forget_login_settings(void)
 	pfree(server_settings);
 	server_settings = NULL;
 	MemoryContextSwitchTo(old);
+}
+
+PGDLLEXPORT void kyber_helper_main(Datum arg);
+
+/* How long a helper with nothing to run stays, and how long one lives at most, or with more memory than this: what Postgres keeps for a process's life, and the plans it keeps for the statements it ran, go with it. */
+#define HELPER_IDLE_MS 60000
+#define HELPER_LIFE_MS (60 * 60 * 1000)
+#define HELPER_KEEPS ((Size) 64 * 1024 * 1024)
+
+/*
+ * A helper: a session made as the worker's is, with no slot, no channel and no query of its own.
+ */
+void
+kyber_helper_main(Datum arg)
+{
+	Oid			dboid = DatumGetObjectId(arg);
+	HASHCTL		ctl;
+	int			slot;
+	int			at;
+	pid_t		boss;
+	TimestampTz idle_since;
+	TimestampTz born = GetCurrentTimestamp();
+
+	pqsignal(SIGTERM, die);
+	pqsignal(SIGINT, StatementCancelHandler);
+	pqsignal(SIGHUP, SignalHandlerForConfigReload);
+	BackgroundWorkerUnblockSignals();
+	memcpy(&slot, MyBgworkerEntry->bgw_extra, sizeof(int));
+	memcpy(&at, MyBgworkerEntry->bgw_extra + sizeof(int), sizeof(int));
+	require_shared();
+	my_db = &shared->dbs[slot];
+	my_helper = &my_db->helpers[at];
+	boss = my_db->owner;
+	if (my_db->dboid != dboid || boss == 0)
+		proc_exit(0);
+	my_helper->overran = 0;
+	my_helper->leave = false;
+	my_helper->pid = MyProcPid;
+	my_helper->latch = MyLatch;
+	in_recovery = RecoveryInProgress();
+	before_shmem_exit(helper_exit, PointerGetDatum(my_helper));
+	remember_server_settings();
+	BackgroundWorkerInitializeConnectionByOid(dboid, InvalidOid, 0);
+	before_shmem_exit(note_session_ended, (Datum) 0);
+	forget_login_settings();
+	RegisterTimeout(USER_TIMEOUT, rerun_overran);
+	SetConfigOption("exit_on_error", "off", PGC_SUSET, PGC_S_OVERRIDE);
+#if PG_VERSION_NUM >= 170000
+	SetConfigOption("transaction_timeout", "0", PGC_SUSET, PGC_S_OVERRIDE);
+#endif
+	install_rerun_hooks();
+	prev_executor_run = ExecutorRun_hook;
+	ExecutorRun_hook = nesting_executor_run;
+	prev_executor_finish = ExecutorFinish_hook;
+	ExecutorFinish_hook = nesting_executor_finish;
+	SetConfigOption("default_transaction_isolation", "repeatable read", PGC_USERSET, PGC_S_SESSION);
+	SetConfigOption("application_name", "kyber helper", PGC_USERSET, PGC_S_SESSION);
+	session_lock_timeout = LockTimeout;
+	SetConfigOption("client_encoding", GetDatabaseEncodingName(), PGC_USERSET, PGC_S_SESSION);
+	worker_cxt = AllocSetContextCreate(TopMemoryContext, "kyber worker", ALLOCSET_DEFAULT_SIZES);
+	row_cxt = AllocSetContextCreate(worker_cxt, "kyber row", ALLOCSET_DEFAULT_SIZES);
+	delta_cxt = AllocSetContextCreate(worker_cxt, "kyber delta queries", ALLOCSET_DEFAULT_SIZES);
+	ctl.hcxt = worker_cxt;
+	ctl.keysize = sizeof(uint64);
+	ctl.entrysize = sizeof(StatementEntry);
+	statements = hash_create("kyber worker statements", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	ctl.entrysize = sizeof(PlanBucket);
+	kept_plans = hash_create("kyber worker kept plans", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	kept_statements = hash_create("kyber worker kept statements", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	ctl.entrysize = sizeof(uint64);
+	catalog_watches = hash_create("kyber worker catalog watches", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	count_invalidations();
+	settings_counter = SharedInvalidMessageCounter;
+	(void) read_role_settings();
+	kyber_delivery_attach();
+	hold_cancel();
+	idle_since = GetCurrentTimestamp();
+	pg_atomic_write_u32(&my_helper->state, HELPER_IDLE);
+	if (my_db->latch)
+		SetLatch(my_db->latch);
+	for (;;)
+	{
+		CHECK_FOR_INTERRUPTS();
+		QueryCancelPending = false;
+		if (ConfigReloadPending)
+		{
+			ConfigReloadPending = false;
+			ProcessConfigFile(PGC_SIGHUP);
+			session_lock_timeout = LockTimeout;
+			catalog_changed = true;
+		}
+		if (my_db->owner != boss)
+			proc_exit(0);
+		if (reply_seg != NULL && pg_atomic_read_u32(&my_helper->state) != HELPER_DONE)
+			reply_let_go();
+		if (pg_atomic_read_u32(&my_helper->state) == HELPER_ASKED)
+		{
+			pg_read_barrier();
+			helper_run(my_helper);
+			idle_since = GetCurrentTimestamp();
+			if (MemoryContextMemAllocated(TopMemoryContext, true) > HELPER_KEEPS || TimestampDifferenceExceeds(born, idle_since, HELPER_LIFE_MS))
+				my_helper->leave = true;
+			continue;
+		}
+		if (my_helper->leave || TimestampDifferenceExceeds(idle_since, GetCurrentTimestamp(), HELPER_IDLE_MS))
+		{
+			uint32		idle = HELPER_IDLE;
+
+			if (pg_atomic_compare_exchange_u32(&my_helper->state, &idle, HELPER_NONE))
+				proc_exit(0);
+		}
+		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 1000, PG_WAIT_EXTENSION);
+		ResetLatch(MyLatch);
+	}
 }
 
 PGDLLEXPORT void kyber_worker_main(Datum arg);
@@ -20210,7 +22006,11 @@ kyber_worker_main(Datum arg)
 			double		before_cpu = scrubbing ? worker_cpu_us() : 0;
 			bool		was_scrubbing = scrubbing;
 
+			if (jobs_out > 0 || helper_awaited || kyber_rerun_helpers > 0)
+				busy = offload_collect() || busy;
 			busy = run_batch() || requests || busy;
+			busy = busy || handed_latch;
+			handed_latch = false;
 			if (was_scrubbing)
 			{
 				scrub_tokens_us -= worker_cpu_us() - before_cpu;
